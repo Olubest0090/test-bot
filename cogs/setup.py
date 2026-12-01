@@ -50,7 +50,7 @@ class Setup(commands.Cog):
                 data = await self.bot.pw_client.get_alliance_by_name(api_key, alliance.strip())
         except Exception as e:
             await interaction.followup.send(
-                embed=embeds.error("API Error", f"Could not contact the test API:\n```{e}```")
+                embed=embeds.error("API Error", f"Could not contact the test API:\\n```{e}```")
             )
             return
 
@@ -69,7 +69,7 @@ class Setup(commands.Cog):
         await interaction.followup.send(
             embed=embeds.success(
                 "Alliance Linked",
-                f"**{data['name']}** (ID `{data['id']}`) is now linked to this server.\n"
+                f"**{data['name']}** (ID `{data['id']}`) is now linked to this server.\\n"
                 f"Score: {data.get('score', 0):,.2f}",
             )
         )
@@ -86,28 +86,58 @@ class Setup(commands.Cog):
         await interaction.response.defer(ephemeral=True)
 
         key = key.strip()
-        if len(key) < 20:
+        if not key:
             await interaction.followup.send(
-                embed=embeds.error("Invalid Key", "That does not look like a valid API key.")
+                embed=embeds.error("Invalid Key", "Please provide your TEST server API key.")
             )
             return
 
-        # Quick validation: try a tiny query
+        # Validate by making a minimal authenticated request. Do not impose
+        # an arbitrary key-length rule: the TEST server may issue short keys.
         try:
-            await self.bot.pw_client.get_nation(key, 1)  # just to test the key
+            await self.bot.pw_client._query(
+                key,
+                "query { nations(first: 1) { data { id } } }",
+            )
         except Exception as e:
-            # Key might still be valid if nation 1 doesn't exist; only fail on auth errors
-            if "api key" in str(e).lower() or "unauthorized" in str(e).lower():
+            message = str(e)
+            lowered = message.lower()
+            auth_markers = (
+                "api key",
+                "invalid key",
+                "unauthorized",
+                "unauthorised",
+                "authentication",
+                "not authorized",
+                "not authorised",
+                "forbidden",
+            )
+
+            if any(marker in lowered for marker in auth_markers):
                 await interaction.followup.send(
-                    embed=embeds.error("Invalid API Key", f"The test API rejected this key:\n```{e}```")
+                    embed=embeds.error(
+                        "Invalid API Key",
+                        "The TEST server rejected this API key. Check that it was copied completely "
+                        "from your TEST server account.",
+                    )
                 )
-                return
+            else:
+                await interaction.followup.send(
+                    embed=embeds.error(
+                        "API Validation Failed",
+                        "I could not verify the key because the TEST API returned an error. "
+                        "No key was saved. Please try again shortly.\\n"
+                        f"```{message[:700]}```",
+                    )
+                )
+            return
 
         await database.set_guild_api_key(interaction.guild_id, key)
         await interaction.followup.send(
             embed=embeds.success(
                 "API Key Saved",
-                "API key stored for this server. You can now run `/setup alliance`.",
+                "The TEST API accepted the key and it has been stored for this server. "
+                "You can now run `/setup alliance`.",
             )
         )
 
@@ -169,13 +199,13 @@ class Setup(commands.Cog):
             roles.append(f"**{rtype}:** {f'<@&{rid}>' if rid else '*not set*'}")
 
         text = (
-            f"**API Key:** {api_set}\n"
-            f"**Alliance:** {alliance}\n\n"
-            f"**Roles**\n" + "\n".join(roles) + "\n\n"
-            f"**Alert Channels**\n"
-            f"Defense: {ch(alerts.get('defense_channel_id'))}\n"
-            f"Offense: {ch(alerts.get('offensive_channel_id'))}\n"
-            f"Espionage: {ch(alerts.get('espionage_channel_id'))}\n"
+            f"**API Key:** {api_set}\\n"
+            f"**Alliance:** {alliance}\\n\\n"
+            f"**Roles**\\n" + "\\n".join(roles) + "\\n\\n"
+            f"**Alert Channels**\\n"
+            f"Defense: {ch(alerts.get('defense_channel_id'))}\\n"
+            f"Offense: {ch(alerts.get('offensive_channel_id'))}\\n"
+            f"Espionage: {ch(alerts.get('espionage_channel_id'))}\\n"
             f"MA Notify: {ch(alerts.get('ma_notify_channel_id'))}"
         )
 
