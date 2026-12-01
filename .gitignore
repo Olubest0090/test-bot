@@ -1,4 +1,8 @@
+# Environment variables
 .env
+.env.*
+
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
@@ -8,7 +12,14 @@ venv/
 .venv/
 env/
 *.log
-.DS_Store
+
+# Databases
 *.db
+
+# Node.js
+node_modules/
+
+# Editors
+.DS_Store
 .idea/
 .vscode/
