@@ -200,3 +200,41 @@ async def user_has_gov_role(guild_id: int, member: Any, role_types: list[str] | 
         if rid and any(r.id == rid for r in member.roles):
             return True
     return False
+
+
+# Persistent per-guild/per-war alert deduplication.
+async def is_war_alerted(guild_id: int, war_id: int, alert_field: str) -> bool:
+    allowed = {"alerted_defense", "alerted_offensive"}
+    if alert_field not in allowed:
+        raise ValueError(f"Unsupported war alert field: {alert_field}")
+    key = f"{guild_id}:{war_id}"
+    if _use_memory():
+        row = _memory["seen_wars"].get(key, {})
+        return bool(row.get(alert_field, False))
+    res = (
+        _client.table("seen_wars")
+        .select(alert_field)
+        .eq("guild_id", guild_id)
+        .eq("war_id", war_id)
+        .limit(1)
+        .execute()
+    )
+    return bool(res.data and res.data[0].get(alert_field))
+
+
+async def mark_war_alerted(guild_id: int, war_id: int, alert_field: str) -> None:
+    allowed = {"alerted_defense", "alerted_offensive"}
+    if alert_field not in allowed:
+        raise ValueError(f"Unsupported war alert field: {alert_field}")
+    key = f"{guild_id}:{war_id}"
+    if _use_memory():
+        row = _memory["seen_wars"].setdefault(
+            key, {"guild_id": guild_id, "war_id": war_id}
+        )
+        row[alert_field] = True
+        return
+    _client.table("seen_wars").upsert({
+        "guild_id": guild_id,
+        "war_id": war_id,
+        alert_field: True,
+    }, on_conflict="guild_id,war_id").execute()

@@ -103,7 +103,10 @@ class Alerts(commands.Cog):
             if war.get("_side") != "defense":
                 continue
 
-            # TODO: proper seen_wars tracking once DB helpers are expanded
+            # Do not announce the same active war every polling cycle.
+            if await database.is_war_alerted(guild.id, int(war_id), "alerted_defense"):
+                continue
+
             defense_ch_id = alerts.get("defense_channel_id")
             if not defense_ch_id:
                 continue
@@ -124,8 +127,15 @@ class Alerts(commands.Cog):
             )
             try:
                 await channel.send(embed=embed)
+                await database.mark_war_alerted(
+                    guild.id, int(war_id), "alerted_defense"
+                )
             except Exception:
-                pass
+                # Failed sends are not marked, so the next poll can retry.
+                import logging
+                logging.getLogger("test-bot.alerts").exception(
+                    "Failed to send/record war alert %s", war_id
+                )
 
 
 async def setup(bot: commands.Bot):
