@@ -1,131 +1,115 @@
 """
-/advise — simple war advice based on military comparison.
+/advise — military comparison, score-range check, battle-odds ESTIMATES and
+practical recommendations. Estimates are not guarantees.
 """
 
 from __future__ import annotations
+
+import logging
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from utils import database, embeds
+from utils.advice import build_advice
+from utils.nations import _int, _num, mil_line, nation_url, resolve_nation
+
+log = logging.getLogger("test-bot.advise")
+
+
+def _ratio(a, b) -> str:
+    if b == 0:
+        return "∞" if a > 0 else "—"
+    return f"{a / b:.2f}x"
 
 
 class WarAdvisor(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @app_commands.command(name="advise", description="Get a quick military comparison / advice vs an enemy")
+    @app_commands.command(name="advise", description="Military comparison, battle odds estimate and advice vs an enemy")
     @app_commands.describe(
-        enemy="Enemy nation ID or name",
-        me="Your nation ID or name (defaults to your linked nation)",
+        enemy="Enemy nation ID, URL or name",
+        me="Your nation ID, URL or name (defaults to your linked nation)",
     )
-    async def advise(
-        self,
-        interaction: discord.Interaction,
-        enemy: str,
-        me: str | None = None,
-    ):
+    async def advise(self, interaction: discord.Interaction, enemy: str, me: str | None = None):
         api_key = await database.get_api_key(interaction.guild_id)
         if not api_key:
             await interaction.response.send_message(
-                embed=embeds.error("Not Configured", "Run `/setup apikey` first."),
-                ephemeral=True,
+                embed=embeds.error("Not Configured", "Run `/setup apikey` first."), ephemeral=True
             )
             return
 
         await interaction.response.defer()
-
-        # Resolve enemy
         try:
-            if enemy.strip().isdigit():
-                enemy_n = await self.bot.pw_client.get_nation(api_key, int(enemy))
+            enemy_n = await resolve_nation(self.bot.pw_client, api_key, enemy)
+            if not enemy_n:
+                await interaction.followup.send(embed=embeds.error("Enemy Not Found", f"`{enemy}`"))
+                return
+
+            my_n = None
+            if me:
+                my_n = await resolve_nation(self.bot.pw_client, api_key, me)
             else:
-                enemy_n = await self.bot.pw_client.get_nation_by_name(api_key, enemy.strip())
+                my_id = await database.get_nation_id_for_user(interaction.user.id)
+                if my_id:
+                    my_n = await self.bot.pw_client.get_nation(api_key, my_id)
+            if not my_n:
+                await interaction.followup.send(embed=embeds.error(
+                    "Your Nation Unknown", "Link your nation with `/link` or pass the `me` parameter."))
+                return
         except Exception as e:
-            await interaction.followup.send(embed=embeds.error("API Error", str(e)))
+            log.exception("advise lookup failed")
+            await interaction.followup.send(embed=embeds.error("API Error", f"```{str(e)[:1500]}```"))
             return
 
-        if not enemy_n:
-            await interaction.followup.send(embed=embeds.error("Enemy Not Found", f"`{enemy}`"))
-            return
+        a = build_advice(my_n, enemy_n)
 
-        # Resolve self
-        my_n = None
-        if me:
-            try:
-                if me.strip().isdigit():
-                    my_n = await self.bot.pw_client.get_nation(api_key, int(me))
-                else:
-                    my_n = await self.bot.pw_client.get_nation_by_name(api_key, me.strip())
-            except Exception:
-                pass
-        else:
-            my_id = await database.get_nation_id_for_user(interaction.user.id)
-            if my_id:
-                my_n = await self.bot.pw_client.get_nation(api_key, my_id)
-
-        if not my_n:
-            await interaction.followup.send(
-                embed=embeds.error(
-                    "Your Nation Unknown",
-                    "Link your nation with `/link` or pass the `me` parameter.",
-                )
-            )
-            return
-
-        def mil(n):
-            return {
-                "soldiers": n.get("soldiers") or 0,
-                "tanks": n.get("tanks") or 0,
-                "aircraft": n.get("aircraft") or 0,
-                "ships": n.get("ships") or 0,
-                "missiles": n.get("missiles") or 0,
-                "nukes": n.get("nukes") or 0,
-                "spies": n.get("spies") or 0,
-                "score": n.get("score") or 0,
-            }
-
-        mine = mil(my_n)
-        theirs = mil(enemy_n)
-
-        def ratio(a, b):
-            if b == 0:
-                return "∞" if a > 0 else "—"
-            return f"{a / b:.2f}x"
+        def row(label, key):
+            return f"`{label:<9}{_int(my_n.get(key)):>9,}  vs  {_int(enemy_n.get(key)):<9,} ({_ratio(_int(my_n.get(key)), _int(enemy_n.get(key)))})`"
 
         lines = [
-            f"**You:** {my_n['nation_name']} ({mine['score']:,.2f})",
-            f"**Enemy:** {enemy_n['nation_name']} ({theirs['score']:,.2f})",
+            f"**You:** [{my_n['nation_name']}]({nation_url(my_n['id'])}) — {a['my_score']:,.2f}",
+            f"**Enemy:** [{enemy_n['nation_name']}]({nation_url(enemy_n['id'])}) — {a['enemy_score']:,.2f}",
             "",
-            f"`Soldiers  {mine['soldiers']:>8,}  vs  {theirs['soldiers']:<8,}  ({ratio(mine['soldiers'], theirs['soldiers'])})`",
-            f"`Tanks     {mine['tanks']:>8,}  vs  {theirs['tanks']:<8,}  ({ratio(mine['tanks'], theirs['tanks'])})`",
-            f"`Aircraft  {mine['aircraft']:>8,}  vs  {theirs['aircraft']:<8,}  ({ratio(mine['aircraft'], theirs['aircraft'])})`",
-            f"`Ships     {mine['ships']:>8,}  vs  {theirs['ships']:<8,}  ({ratio(mine['ships'], theirs['ships'])})`",
-            f"`Missiles  {mine['missiles']:>8,}  vs  {theirs['missiles']:<8,}`",
-            f"`Nukes     {mine['nukes']:>8,}  vs  {theirs['nukes']:<8,}`",
-            f"`Spies     {mine['spies']:>8,}  vs  {theirs['spies']:<8,}`",
+            "**Score range**",
+            f"You can declare on {a['my_range'][0]:,.0f}–{a['my_range'][1]:,.0f}: "
+            f"{'✅ in range' if a['can_hit'] else '❌ out of range'}",
+            f"They can declare on {a['enemy_range'][0]:,.0f}–{a['enemy_range'][1]:,.0f}: "
+            f"{'⚠️ you are in their range' if a['can_be_hit'] else 'you are outside their range'}",
+            "",
+            "**Military**",
+            row("Soldiers", "soldiers"),
+            row("Tanks", "tanks"),
+            row("Aircraft", "aircraft"),
+            row("Ships", "ships"),
+            f"`Missiles  {_int(my_n.get('missiles')):>9,}  vs  {_int(enemy_n.get('missiles')):<9,}`",
+            f"`Nukes     {_int(my_n.get('nukes')):>9,}  vs  {_int(enemy_n.get('nukes')):<9,}`",
+            f"`Spies     {_int(my_n.get('spies')):>9,}  vs  {_int(enemy_n.get('spies')):<9,}`",
         ]
+        if a["existing_war"]:
+            w = a["existing_war"]
+            lines += ["", f"⚔️ You are already at war with them (war `{w['id']}`, {w['turns_left']} turns left)."]
 
-        # Simple advice
-        advice = []
-        if mine["aircraft"] > theirs["aircraft"] * 1.3:
-            advice.append("• Strong air advantage — consider air attacks / superiority.")
-        if mine["tanks"] > theirs["tanks"] * 1.3 and mine["soldiers"] > theirs["soldiers"]:
-            advice.append("• Ground advantage — ground battles look favorable.")
-        if mine["ships"] > theirs["ships"] * 1.2:
-            advice.append("• Naval advantage — blockade is realistic.")
-        if theirs["spies"] > mine["spies"] + 10:
-            advice.append("• Enemy has more spies — be careful with military builds.")
-        if not advice:
-            advice.append("• Numbers are close — play carefully and watch MAP/resistance.")
+        lines += ["", "**Estimated odds if you attack** (per attack, you as attacker)"]
+        for k in ("air", "ground", "naval"):
+            o = a["odds"][k]
+            lines.append(
+                f"`{k:<6}` win ~{o['win_pct']:.0f}% · immense ~{o['immense_pct']:.0f}% · "
+                f"fail ~{o['fail_pct']:.0f}% · {o['map_cost']} MAP ({o['label']})"
+            )
 
-        lines.append("")
-        lines.append("**Quick Advice**")
-        lines.extend(advice)
+        if a["considerations"]:
+            lines += ["", "**Blockers / cautions**"] + [f"• {c}" for c in a["considerations"]]
+        lines += ["", "**Recommendations**"] + [f"• {r}" for r in a["recommendations"]]
+        if a["notes"]:
+            lines += ["", "**Notes**"] + [f"• {n}" for n in a["notes"]]
 
-        embed = embeds.info("War Advice", "\n".join(lines))
-        embed.set_footer(text="Test Server Bot • Simple comparison only")
+        embed = embeds.info("War Advice", "\n".join(lines)[:4000])
+        embed.set_footer(
+            text="Estimates from standard formulas with fully-armed soldiers and no modifiers — not guarantees."
+        )
         await interaction.followup.send(embed=embed)
 
 

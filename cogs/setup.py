@@ -50,7 +50,7 @@ class Setup(commands.Cog):
                 data = await self.bot.pw_client.get_alliance_by_name(api_key, alliance.strip())
         except Exception as e:
             await interaction.followup.send(
-                embed=embeds.error("API Error", f"Could not contact the test API:\\n```{e}```")
+                embed=embeds.error("API Error", f"Could not contact the test API:\n```{e}```")
             )
             return
 
@@ -69,7 +69,7 @@ class Setup(commands.Cog):
         await interaction.followup.send(
             embed=embeds.success(
                 "Alliance Linked",
-                f"**{data['name']}** (ID `{data['id']}`) is now linked to this server.\\n"
+                f"**{data['name']}** (ID `{data['id']}`) is now linked to this server.\n"
                 f"Score: {data.get('score', 0):,.2f}",
             )
         )
@@ -126,7 +126,7 @@ class Setup(commands.Cog):
                     embed=embeds.error(
                         "API Validation Failed",
                         "I could not verify the key because the TEST API returned an error. "
-                        "No key was saved. Please try again shortly.\\n"
+                        "No key was saved. Please try again shortly.\n"
                         f"```{message[:700]}```",
                     )
                 )
@@ -198,21 +198,85 @@ class Setup(commands.Cog):
             rid = await database.get_guild_role(interaction.guild_id, rtype)
             roles.append(f"**{rtype}:** {f'<@&{rid}>' if rid else '*not set*'}")
 
+        rooms_on = await database.is_warroom_enabled(interaction.guild_id)
+
         text = (
-            f"**API Key:** {api_set}\\n"
-            f"**Alliance:** {alliance}\\n\\n"
-            f"**Roles**\\n" + "\\n".join(roles) + "\\n\\n"
-            f"**Alert Channels**\\n"
-            f"Defense: {ch(alerts.get('defense_channel_id'))}\\n"
-            f"Offense: {ch(alerts.get('offensive_channel_id'))}\\n"
-            f"Espionage: {ch(alerts.get('espionage_channel_id'))}\\n"
-            f"MA Notify: {ch(alerts.get('ma_notify_channel_id'))}"
+            f"**API Key:** {api_set}\n"
+            f"**Alliance:** {alliance}\n\n"
+            f"**Roles**\n" + "\n".join(roles) + "\n\n"
+            f"**Alert Channels**\n"
+            f"Defense: {ch(alerts.get('defense_channel_id'))}\n"
+            f"Offense: {ch(alerts.get('offensive_channel_id'))}\n"
+            f"Espionage: {ch(alerts.get('espionage_channel_id'))}\n"
+            f"MA Notify: {ch(alerts.get('ma_notify_channel_id'))}\n\n"
+            f"**Auto war rooms:** {'ON' if rooms_on else 'OFF'}"
         )
 
         await interaction.response.send_message(
             embed=embeds.info("Server Configuration", text),
             ephemeral=True,
         )
+
+    # ------------------------------------------------------------------
+    # Permission check
+    # ------------------------------------------------------------------
+
+    @setup_group.command(name="check", description="Check that the bot has the Discord permissions it needs")
+    async def check(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        me = guild.me
+        gp = me.guild_permissions
+        ok, bad = [], []
+
+        def rec(flag, label, hint=""):
+            (ok if flag else bad).append(label if flag else f"{label}{' — ' + hint if hint else ''}")
+
+        rec(gp.manage_channels, "Manage Channels", "needed to create private war rooms")
+        rec(gp.manage_roles, "Manage Roles", "recommended so war-room overwrites can be applied reliably")
+        rec(gp.manage_messages, "Manage Messages", "needed to pin the war info message")
+
+        alerts = await database.get_alerts_config(guild.id) or {}
+        for key, label in (("defense_channel_id", "Defense alerts"), ("offensive_channel_id", "Offense alerts")):
+            cid = alerts.get(key)
+            if not cid:
+                bad.append(f"{label}: channel not set (`/alerts channel`)")
+                continue
+            ch = guild.get_channel(cid)
+            if ch is None:
+                bad.append(f"{label}: channel <#{cid}> not found")
+                continue
+            p = ch.permissions_for(me)
+            missing = [n for n, v in (("View Channel", p.view_channel), ("Send Messages", p.send_messages),
+                                      ("Embed Links", p.embed_links)) if not v]
+            if missing:
+                bad.append(f"{label} <#{cid}>: missing {', '.join(missing)}")
+            else:
+                ok.append(f"{label} <#{cid}>: can post")
+
+        ma_id = await database.get_guild_role(guild.id, "MA")
+        if not ma_id:
+            bad.append("MA role not registered (`/setup role`) — defensive alerts will not ping MA")
+        else:
+            role = guild.get_role(ma_id)
+            if role is None:
+                bad.append("MA role was deleted — register it again")
+            elif role.mentionable or gp.mention_everyone:
+                ok.append(f"MA role {role.mention} can be pinged")
+            else:
+                bad.append(f"MA role {role.mention} is not mentionable and I lack **Mention Everyone** — pings will not notify")
+
+        for rtype in ("GOV", "EA", "FA", "IA"):
+            if not await database.get_guild_role(guild.id, rtype):
+                bad.append(f"{rtype} role not registered — it will not get war-room access")
+
+        text = ""
+        if ok:
+            text += "✅ " + "\n✅ ".join(ok) + "\n"
+        if bad:
+            text += "\n⚠️ " + "\n⚠️ ".join(bad)
+        text += "\n\nDM delivery (for `/counter`) depends on each member's privacy settings and cannot be pre-checked."
+        make = embeds.warning if bad else embeds.success
+        await interaction.response.send_message(embed=make("Permission Check", text[:4000]), ephemeral=True)
 
 
 async def setup(bot: commands.Bot):

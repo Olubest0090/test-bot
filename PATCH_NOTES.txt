@@ -1,0 +1,24 @@
+TEST BOT PATCH — API KEY VALIDATION
+
+This patch updates only cogs/setup.py.
+
+What changed:
+- Removed the incorrect minimum 20-character API-key restriction.
+- Uses a minimal authenticated request to the TEST Politics & War API.
+- Saves the key only after the API request succeeds.
+- Separates rejected-key errors from API/network validation failures.
+- Keeps the existing /setup commands and database layout unchanged.
+
+Apply in Termux from ~/test-bot:
+  unzip -o test-bot-apikey-fix.zip -d .
+  python -m py_compile cogs/setup.py
+  git diff -- cogs/setup.py
+  git add cogs/setup.py
+  git commit -m "Fix test API key validation"
+  git push
+
+Then Render will deploy the new commit automatically if auto-deploy is enabled.
+If not, use Manual Deploy -> Deploy latest commit.
+
+Do not paste API keys into chat or commit them to GitHub.
+The key shown in the earlier screenshot should be regenerated before use.

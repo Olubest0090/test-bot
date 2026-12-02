@@ -42,6 +42,7 @@ INITIAL_COGS = (
     "cogs.alerts",
     "cogs.warroom",
     "cogs.waradvisor",
+    "cogs.counter",
 )
 
 
