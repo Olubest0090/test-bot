@@ -34,7 +34,8 @@ class Harness:
     async def ensure(self, w):
         if self.fail_room:
             raise RuntimeError("Missing Permissions")
-        enemy = w["attacker"]
+        # The room belongs to the ENEMY: the attacker on defense, the defender on offense.
+        enemy = w["attacker"] if w["_side"] == "defense" else w["defender"]
 
         async def exists(_cid):
             return True
@@ -105,14 +106,27 @@ class AlertTests(unittest.IsolatedAsyncioTestCase):
         await poll(h, new)
         self.assertEqual([a[0] for a in h.alerts], [3])
 
-    async def test_offensive_alert_has_no_room(self):
+    async def test_offensive_war_creates_room_for_the_target(self):
         h = Harness()
         await poll(h, [])
         await poll(h, [war(20, "offense", attacker_id=1, defender_id=800, att_alliance=OUR_ALLIANCE, def_alliance=77)])
         self.assertEqual(len(h.alerts), 1)
         self.assertEqual(h.alerts[0][1], "offense")
-        self.assertIsNone(h.alerts[0][2])
-        self.assertEqual(h.rooms_created, [])
+        self.assertEqual(h.alerts[0][2], 5800)  # the room of the TARGET (enemy 800)
+        self.assertEqual(h.rooms_created, [800])
+
+    async def test_offense_and_defense_against_same_enemy_share_one_room(self):
+        h = Harness()
+        await poll(h, [])
+        # Enemy 900 attacks our member 1 (defense) and our member 2 attacks enemy 900 (offense).
+        wars = [
+            war(11, "defense", attacker_id=900, defender_id=1),
+            war(12, "offense", attacker_id=2, defender_id=900, att_alliance=OUR_ALLIANCE, def_alliance=77),
+        ]
+        r = await poll(h, wars)
+        self.assertEqual(h.rooms_created, [900])  # one room, created once
+        self.assertEqual([x[2] for x in h.alerts], [5900, 5900])
+        self.assertEqual(len(r.rooms), 2)
 
     async def test_each_side_announced_independently(self):
         h = Harness()

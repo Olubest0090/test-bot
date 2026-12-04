@@ -1,24 +1,27 @@
-TEST BOT PATCH — API KEY VALIDATION
+TEST BOT PATCH: WAR ROOMS (offensive wars + live attack feed)
 
-This patch updates only cogs/setup.py.
+What was wrong
+- Rooms were only ever created for DEFENSIVE wars, so members who attacked an
+  enemy were never added.
+- There was no live attack feed at all.
 
-What changed:
-- Removed the incorrect minimum 20-character API-key restriction.
-- Uses a minimal authenticated request to the TEST Politics & War API.
-- Saves the key only after the API request succeeds.
-- Separates rejected-key errors from API/network validation failures.
-- Keeps the existing /setup commands and database layout unchanged.
+What changed
+- Offensive wars now create/reuse a room for the target. Every member fighting
+  the same enemy (offense or defense) shares one room.
+- New live attack feed: every 60 seconds each room gets the new attacks of its
+  active wars (utils/attacks.py, utils/pw_attacks.py, utils/attack_state.py).
+  If the API rejects an attack field, that field is dropped and the feed keeps
+  working.
+- The feed pass also adds any member who is fighting that enemy but was missed
+  (for example their war was announced before the room existed).
+- A member is recorded as added only after access really worked; failures are
+  retried on the next cycle.
+- /warroom sync now covers offensive wars too.
 
-Apply in Termux from ~/test-bot:
-  unzip -o test-bot-apikey-fix.zip -d .
-  python -m py_compile cogs/setup.py
-  git diff -- cogs/setup.py
-  git add cogs/setup.py
-  git commit -m "Fix test API key validation"
-  git push
+DO THIS ONCE (Supabase SQL editor)
+- Run database/migrations/seen_attacks.sql. Without it the feed still works,
+  but after a restart attacks from the last 30 minutes can be posted again.
 
-Then Render will deploy the new commit automatically if auto-deploy is enabled.
-If not, use Manual Deploy -> Deploy latest commit.
-
-Do not paste API keys into chat or commit them to GitHub.
-The key shown in the earlier screenshot should be regenerated before use.
+Checks
+- Render logs show "WarAttack field ... dropping it" if the test API lacks a field (harmless).
+- Members who never ran /link cannot be added to a room.

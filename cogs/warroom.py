@@ -1,27 +1,39 @@
 """
-/warroom — war rooms (create / close / list / sync / auto).
+/warroom — war rooms (create / close / list / sync / auto) and the live attack feed.
 
-Automatic rooms: when the alert poller sees a NEW defensive war it calls
-Warroom.ensure_room_for_war(). One private room per ENEMY NATION per server;
-if the same enemy hits several of our members they share the room.
+Automatic rooms: when the alert poller sees a NEW war (defensive OR offensive)
+it calls Warroom.ensure_room_for_war(). One private room per ENEMY NATION per
+server; every member fighting that enemy shares the room.
+
+Live attack feed: every minute, each room gets the new attacks of its active
+wars posted into it (see utils/attacks.py). The same pass also makes sure every
+member who is fighting that enemy has access, so nobody is missed if their war
+was announced before the room existed.
 
 Private by design: @everyone cannot see the room. Access is granted to the
 registered government roles (MA, GOV, EA, FA, IA), to the bot, and to the
-attacked member (if linked).
+members fighting the enemy (if linked).
 """
 
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
-from utils import database, embeds, war_rooms
+from utils import attack_state, attacks, database, embeds, war_rooms
 from utils.nations import nation_block, nation_url, war_url
+from utils.pw_api import PWApiError
+from utils.pw_attacks import fetch_war_attacks
 
 log = logging.getLogger("test-bot.warroom")
+
+ATTACK_FEED_INTERVAL_SECONDS = 60
+MAX_ATTACK_QUERIES_PER_CYCLE = 30   # API calls (one per war) per server per cycle
+MAX_ATTACKS_PER_ROOM_PER_CYCLE = 20
 
 
 def build_pin_embed(enemy: dict, our_nations: list[dict], wars: list[dict] | None = None) -> discord.Embed:
@@ -42,6 +54,13 @@ def build_pin_embed(enemy: dict, our_nations: list[dict], wars: list[dict] | Non
 class Warroom(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        # (channel_id, discord_user_id) already given access; avoids a database
+        # lookup for every member on every feed cycle.
+        self._granted: set[tuple[int, int]] = set()
+        self.attack_feed.start()
+
+    def cog_unload(self):
+        self.attack_feed.cancel()
 
     warroom_group = app_commands.Group(
         name="warroom",
@@ -125,14 +144,26 @@ class Warroom(commands.Cog):
         if ch:
             await ch.delete(reason="War room record could not be saved")
 
-    async def _grant_member(self, guild: discord.Guild, channel_id: int, our_nation: dict, war: dict | None) -> None:
-        """Give the attacked member access (once) and tell them they are in the room."""
+    async def _grant_member(self, guild: discord.Guild, channel_id: int, our_nation: dict, war: dict | None) -> bool:
+        """Give a member access (once) and tell them they are in the room.
+
+        Returns True only when access was newly granted. A member is recorded as a
+        participant ONLY after access really worked, so a failed attempt (member
+        not found, Discord error) is retried on the next cycle instead of lost.
+        """
         nation_id = our_nation.get("id")
         if not nation_id:
-            return
+            return False
         uid = await database.get_discord_id_for_nation(int(nation_id))
-        if not uid or await database.is_room_participant(channel_id, uid):
-            return
+        if not uid:
+            return False  # nation is not linked to a Discord account
+        key = (int(channel_id), int(uid))
+        if key in self._granted:
+            return False
+        if await database.is_room_participant(channel_id, uid):
+            self._granted.add(key)
+            return False
+
         channel = guild.get_channel(channel_id)
         member = guild.get_member(uid)
         if member is None:
@@ -140,25 +171,35 @@ class Warroom(commands.Cog):
                 member = await guild.fetch_member(uid)
             except discord.HTTPException:
                 member = None
-        if channel and member:
-            try:
-                await channel.set_permissions(
-                    member, view_channel=True, send_messages=True, read_message_history=True
-                )
-                extra = f" ([war timeline]({war_url(war['id'])}))" if war else ""
-                await channel.send(f"{member.mention} you're in this war room — coordinate with MA here.{extra}")
-            except discord.HTTPException:
-                log.exception("could not grant %s access to %s", uid, channel_id)
-                return
+        if channel is None or member is None:
+            log.warning("cannot add %s to room %s yet (channel or member not found); will retry", uid, channel_id)
+            return False
+
+        try:
+            await channel.set_permissions(
+                member, view_channel=True, send_messages=True, read_message_history=True
+            )
+        except discord.HTTPException:
+            log.exception("could not grant %s access to %s; will retry", uid, channel_id)
+            return False
+
         await database.add_room_participant(channel_id, uid)
+        self._granted.add(key)
+        try:
+            extra = f" ([war timeline]({war_url(war['id'])}))" if war else ""
+            await channel.send(f"{member.mention} you're in this war room — coordinate with MA here.{extra}")
+        except discord.HTTPException:
+            log.warning("could not announce %s in room %s", uid, channel_id)
+        return True
 
     # ------------------------------------------------------------------
     # Called by the alert poller
     # ------------------------------------------------------------------
 
     async def ensure_room_for_war(self, guild: discord.Guild, war: dict) -> int | None:
-        enemy = war.get("attacker") or {}
-        ours = war.get("defender") or {}
+        """Create/reuse the room for the ENEMY of this war (works for both sides)
+        and give our member access."""
+        enemy, ours = attacks.enemy_and_ours(war)
         if not enemy.get("id"):
             return None
 
@@ -182,6 +223,104 @@ class Warroom(commands.Cog):
         )
         await self._grant_member(guild, channel_id, ours, war)
         return channel_id
+
+    # ------------------------------------------------------------------
+    # Live attack feed
+    # ------------------------------------------------------------------
+
+    @tasks.loop(seconds=ATTACK_FEED_INTERVAL_SECONDS)
+    async def attack_feed(self):
+        for guild in list(self.bot.guilds):
+            try:
+                await self._feed_guild(guild)
+            except Exception:
+                # One server never stops the loop; the reason is always logged.
+                log.exception("attack feed failed for guild %s", guild.id)
+
+    @attack_feed.before_loop
+    async def _before_attack_feed(self):
+        await self.bot.wait_until_ready()
+
+    @staticmethod
+    def _attack_embed(war: dict, attack: dict) -> discord.Embed:
+        title, lines, ours = attacks.describe_attack(war, attack, nation_url)
+        embed = discord.Embed(
+            title=title,
+            description="\n".join(lines)[:4000],
+            color=discord.Color.green() if ours else discord.Color.red(),
+        )
+        embed.set_footer(text=f"War {war.get('id')} · {'our attack' if ours else 'enemy attack'}")
+        return embed
+
+    async def _feed_guild(self, guild: discord.Guild) -> None:
+        cfg = await database.get_guild_config(guild.id)
+        if not cfg or not cfg.get("api_key") or not cfg.get("alliance_id"):
+            return
+        if not await database.is_warroom_enabled(guild.id):
+            return
+        rooms = await database.get_all_war_rooms(guild.id)
+        if not rooms:
+            return
+        api_key, alliance_id = cfg["api_key"], cfg["alliance_id"]
+
+        wars = await self.bot.pw_client.get_active_wars(api_key, alliance_id)
+        wars_by_enemy: dict[int, list[dict]] = {}
+        for war in wars:
+            if str(war.get("_our_position") or "").upper() == "APPLICANT":
+                continue
+            if attacks.is_internal_war(war, alliance_id):
+                continue
+            enemy, _ours = attacks.enemy_and_ours(war)
+            if enemy.get("id"):
+                wars_by_enemy.setdefault(int(enemy["id"]), []).append(war)
+
+        now = datetime.now(timezone.utc)
+        budget = MAX_ATTACK_QUERIES_PER_CYCLE
+        for room in rooms:
+            room_wars = wars_by_enemy.get(int(room["enemy_nation_id"]))
+            if not room_wars:
+                continue
+            channel = guild.get_channel(int(room["channel_id"]))
+            if channel is None:
+                continue
+
+            # 1) Everyone fighting this enemy gets access: members who attacked it
+            #    (offensive wars) as well as members it attacked (defensive wars).
+            for war in room_wars:
+                _enemy, ours = attacks.enemy_and_ours(war)
+                await self._grant_member(guild, channel.id, ours, war)
+
+            # 2) New attacks of those wars.
+            fresh: list[tuple[dict, dict]] = []
+            for war in room_wars:
+                if budget <= 0:
+                    break
+                budget -= 1
+                try:
+                    loaded = await fetch_war_attacks(self.bot.pw_client, api_key, int(war["id"]))
+                except PWApiError as exc:
+                    log.warning("could not load attacks for war %s: %s", war.get("id"), str(exc)[:200])
+                    continue
+                ids = [int(a["id"]) for a in loaded if a.get("id") is not None]
+                seen = await attack_state.seen_among(guild.id, ids)
+                fresh.extend((war, a) for a in attacks.fresh_attacks(loaded, now=now, seen_ids=seen))
+
+            if not fresh:
+                continue
+            fresh.sort(key=lambda wa: (attacks.parse_attack_time(wa[1]["date"]), int(wa[1]["id"])))
+            batch = fresh[:MAX_ATTACKS_PER_ROOM_PER_CYCLE]
+
+            posted: list[int] = []
+            step = attacks.MAX_EMBEDS_PER_MESSAGE
+            for start in range(0, len(batch), step):
+                chunk = batch[start:start + step]
+                try:
+                    await channel.send(embeds=[self._attack_embed(w, a) for w, a in chunk])
+                except discord.HTTPException:
+                    log.exception("could not post attacks in room %s; will retry", channel.id)
+                    break
+                posted.extend(int(a["id"]) for _w, a in chunk)
+            await attack_state.mark_seen(guild.id, posted)
 
     # ------------------------------------------------------------------
     # Commands
@@ -267,8 +406,8 @@ class Warroom(commands.Cog):
         except Exception:
             log.exception("could not remove war room record for %s", target.id)
 
-    @warroom_group.command(name="auto", description="Turn automatic war rooms for new defensive wars on or off")
-    @app_commands.describe(enabled="True = create a private room for each new defensive enemy")
+    @warroom_group.command(name="auto", description="Turn automatic war rooms for new wars on or off")
+    @app_commands.describe(enabled="True = create a private room for each new enemy (defensive or offensive)")
     async def auto(self, interaction: discord.Interaction, enabled: bool):
         await database.set_warroom_enabled(interaction.guild_id, enabled)
         await interaction.response.send_message(
@@ -286,7 +425,7 @@ class Warroom(commands.Cog):
             embed=embeds.info(f"War Rooms (auto: {'ON' if enabled else 'OFF'})", text), ephemeral=True
         )
 
-    @warroom_group.command(name="sync", description="Create rooms now for all CURRENT defensive wars")
+    @warroom_group.command(name="sync", description="Create rooms now for all CURRENT wars (defensive and offensive)")
     async def sync(self, interaction: discord.Interaction):
         api_key = await database.get_api_key(interaction.guild_id)
         alliance_id = await database.get_alliance_id(interaction.guild_id)
@@ -305,13 +444,15 @@ class Warroom(commands.Cog):
 
         made, failed = 0, []
         for war in wars:
-            if war.get("_side") != "defense" or str(war.get("_our_position") or "").upper() == "APPLICANT":
+            if str(war.get("_our_position") or "").upper() == "APPLICANT":
                 continue
-            a = (war.get("attacker") or {}).get("alliance_id")
-            if a and str(a) == str(alliance_id):
+            if attacks.is_internal_war(war, alliance_id):
+                continue
+            enemy, _ours = attacks.enemy_and_ours(war)
+            if not enemy.get("id"):
                 continue
             try:
-                before = await database.get_war_room(interaction.guild_id, int((war.get("attacker") or {})["id"]))
+                before = await database.get_war_room(interaction.guild_id, int(enemy["id"]))
                 await self.ensure_room_for_war(interaction.guild, war)
                 if not before:
                     made += 1

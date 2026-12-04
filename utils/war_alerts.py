@@ -3,7 +3,7 @@ War-alert decision logic (no Discord imports, so it is unit-testable).
 
 The Discord cog supplies two callbacks:
     send_alert(side, war, room_channel_id, room_note) -> bool
-    ensure_room(war) -> int | None          (defensive wars only)
+    ensure_room(war) -> int | None   (every war with an enemy: defensive AND offensive)
 
 Guarantees:
   * First run per server: every war that is ALREADY active is marked as seen
@@ -13,6 +13,7 @@ Guarantees:
     sends are retried on the next poll.
   * If the baseline state cannot be read/written (migration not run) NOTHING
     is announced for that server: fail closed instead of spamming or losing wars.
+  * Wars between two of our own members never get a room (there is no enemy).
 """
 
 from __future__ import annotations
@@ -91,7 +92,9 @@ async def process_guild_wars(
                 continue
 
             room_id, room_note = None, None
-            if side == "defense" and rooms_enabled and ensure_room and not _is_internal(war, our_alliance_id):
+            # Offensive wars get a room too: the target is the enemy, and every
+            # member fighting that enemy shares the same room.
+            if rooms_enabled and ensure_room and not _is_internal(war, our_alliance_id):
                 try:
                     room_id = await ensure_room(war)
                     if room_id:
