@@ -11,6 +11,11 @@ lost, and the newest attack of a batch also shows the enemy's current total
 military. The same pass also makes sure every member who is fighting that enemy
 has access, so nobody is missed if their war was announced before the room existed.
 
+War-end loot report: when a tracked war leaves the active list, its final
+VICTORY (loot from the loser) and ALLIANCELOOT (loot from the loser's alliance)
+attacks are posted once in the room (see utils/war_end.py). Wars are tracked in
+memory, so a war that ends while the bot is restarting is not reported.
+
 Private by design: @everyone cannot see the room. Access is granted to the
 registered government roles (MA, GOV, EA, FA, IA), to the bot, and to the
 members fighting the enemy (if linked).
@@ -25,7 +30,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from utils import attack_state, attacks, database, embeds, war_rooms
+from utils import attack_state, attacks, database, embeds, war_end, war_rooms
 from utils.nations import nation_block, nation_url, war_url
 from utils.pw_api import PWApiError
 from utils.pw_attacks import fetch_war_attacks
@@ -35,6 +40,7 @@ log = logging.getLogger("test-bot.warroom")
 ATTACK_FEED_INTERVAL_SECONDS = 60
 MAX_ATTACK_QUERIES_PER_CYCLE = 30   # API calls (one per war) per server per cycle
 MAX_ATTACKS_PER_ROOM_PER_CYCLE = 20
+MAX_END_CHECKS = 10                 # cycles to look for loot after a war leaves the active list
 
 
 def build_pin_embed(enemy: dict, our_nations: list[dict], wars: list[dict] | None = None) -> discord.Embed:
@@ -58,6 +64,9 @@ class Warroom(commands.Cog):
         # (channel_id, discord_user_id) already given access; avoids a database
         # lookup for every member on every feed cycle.
         self._granted: set[tuple[int, int]] = set()
+        # guild_id -> war_id -> {"war": last seen war data, "enemy_id": int, "checks": int}
+        # Wars seen active in a room; used to spot when one ends and report its loot.
+        self._tracked_wars: dict[int, dict[int, dict]] = {}
         self.attack_feed.start()
 
     def cog_unload(self):
@@ -253,6 +262,48 @@ class Warroom(commands.Cog):
         embed.set_footer(text=f"War {war.get('id')} · {'our attack' if ours else 'enemy attack'}")
         return embed
 
+    async def _report_war_end(self, guild: discord.Guild, api_key: str, rooms_by_enemy: dict[int, dict],
+                              tracked: dict[int, dict], war_id: int) -> None:
+        """A tracked war left the active list: post its final loot (once) in its room."""
+        info = tracked[war_id]
+        room = rooms_by_enemy.get(info["enemy_id"])
+        channel = guild.get_channel(int(room["channel_id"])) if room else None
+        if channel is None:
+            tracked.pop(war_id, None)  # the room is gone, nothing to post into
+            return
+
+        info["checks"] += 1
+        give_up = info["checks"] >= MAX_END_CHECKS
+        try:
+            loaded = await fetch_war_attacks(self.bot.pw_client, api_key, war_id, include_ended=True)
+        except PWApiError as exc:
+            log.warning("could not load the final attacks of war %s: %s", war_id, str(exc)[:200])
+            if give_up:
+                tracked.pop(war_id, None)
+            return
+
+        ids = [int(a["id"]) for a in loaded if a.get("id") is not None]
+        seen = await attack_state.seen_among(guild.id, ids)
+        loot = war_end.loot_attacks(loaded, seen_ids=seen)
+        if not loot:
+            # Ended by peace or expiry (no victory), or the API is slow: keep looking a while.
+            if give_up:
+                tracked.pop(war_id, None)
+            return
+
+        title, lines, we_won = war_end.describe_war_end(info["war"], loot, nation_url)
+        color = (discord.Color.blurple() if we_won is None
+                 else discord.Color.green() if we_won else discord.Color.red())
+        embed = discord.Embed(title=title, description="\n".join(lines)[:4000], color=color)
+        embed.set_footer(text=f"War {war_id}")
+        try:
+            await channel.send(embed=embed)
+        except discord.HTTPException:
+            log.exception("could not post the war-end loot in room %s; will retry", channel.id)
+            return
+        await attack_state.mark_seen(guild.id, [int(a["id"]) for a in loot])
+        tracked.pop(war_id, None)
+
     async def _feed_guild(self, guild: discord.Guild) -> None:
         cfg = await database.get_guild_config(guild.id)
         if not cfg or not cfg.get("api_key") or not cfg.get("alliance_id"):
@@ -263,6 +314,7 @@ class Warroom(commands.Cog):
         if not rooms:
             return
         api_key, alliance_id = cfg["api_key"], cfg["alliance_id"]
+        rooms_by_enemy = {int(r["enemy_nation_id"]): r for r in rooms}
 
         wars = await self.bot.pw_client.get_active_wars(api_key, alliance_id)
         wars_by_enemy: dict[int, list[dict]] = {}
@@ -277,6 +329,20 @@ class Warroom(commands.Cog):
 
         now = datetime.now(timezone.utc)
         budget = MAX_ATTACK_QUERIES_PER_CYCLE
+
+        # Track wars that have a room; any tracked war that is no longer active has ended.
+        tracked = self._tracked_wars.setdefault(guild.id, {})
+        active_ids = {int(w["id"]) for w in wars}
+        for enemy_id, enemy_wars in wars_by_enemy.items():
+            if enemy_id in rooms_by_enemy:
+                for war in enemy_wars:
+                    tracked[int(war["id"])] = {"war": war, "enemy_id": enemy_id, "checks": 0}
+        for war_id in [w for w in tracked if w not in active_ids]:
+            if budget <= 0:
+                break
+            budget -= 1
+            await self._report_war_end(guild, api_key, rooms_by_enemy, tracked, war_id)
+
         for room in rooms:
             room_wars = wars_by_enemy.get(int(room["enemy_nation_id"]))
             if not room_wars:
@@ -291,7 +357,8 @@ class Warroom(commands.Cog):
                 _enemy, ours = attacks.enemy_and_ours(war)
                 await self._grant_member(guild, channel.id, ours, war)
 
-            # 2) New attacks of those wars.
+            # 2) New attacks of those wars. Final loot (VICTORY / ALLIANCELOOT) is left to
+            #    the war-end report so it is never posted twice.
             fresh: list[tuple[dict, dict]] = []
             for war in room_wars:
                 if budget <= 0:
@@ -304,7 +371,11 @@ class Warroom(commands.Cog):
                     continue
                 ids = [int(a["id"]) for a in loaded if a.get("id") is not None]
                 seen = await attack_state.seen_among(guild.id, ids)
-                fresh.extend((war, a) for a in attacks.fresh_attacks(loaded, now=now, seen_ids=seen))
+                fresh.extend(
+                    (war, a)
+                    for a in attacks.fresh_attacks(loaded, now=now, seen_ids=seen)
+                    if str(a.get("type") or "").upper() not in attacks.LOOT_TYPES
+                )
 
             if not fresh:
                 continue
