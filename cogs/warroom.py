@@ -6,9 +6,10 @@ it calls Warroom.ensure_room_for_war(). One private room per ENEMY NATION per
 server; every member fighting that enemy shares the room.
 
 Live attack feed: every minute, each room gets the new attacks of its active
-wars posted into it (see utils/attacks.py). The same pass also makes sure every
-member who is fighting that enemy has access, so nobody is missed if their war
-was announced before the room existed.
+wars posted into it (see utils/attacks.py). Each attack shows what BOTH sides
+lost, and the newest attack of a batch also shows the enemy's current total
+military. The same pass also makes sure every member who is fighting that enemy
+has access, so nobody is missed if their war was announced before the room existed.
 
 Private by design: @everyone cannot see the room. Access is granted to the
 registered government roles (MA, GOV, EA, FA, IA), to the bot, and to the
@@ -242,8 +243,8 @@ class Warroom(commands.Cog):
         await self.bot.wait_until_ready()
 
     @staticmethod
-    def _attack_embed(war: dict, attack: dict) -> discord.Embed:
-        title, lines, ours = attacks.describe_attack(war, attack, nation_url)
+    def _attack_embed(war: dict, attack: dict, enemy_now: dict | None = None) -> discord.Embed:
+        title, lines, ours = attacks.describe_attack(war, attack, nation_url, enemy_now)
         embed = discord.Embed(
             title=title,
             description="\n".join(lines)[:4000],
@@ -310,12 +311,25 @@ class Warroom(commands.Cog):
             fresh.sort(key=lambda wa: (attacks.parse_attack_time(wa[1]["date"]), int(wa[1]["id"])))
             batch = fresh[:MAX_ATTACKS_PER_ROOM_PER_CYCLE]
 
+            # The enemy's CURRENT military reflects every attack so far, so it is shown
+            # on the newest attack of this batch only (one extra API call per post).
+            enemy_now = None
+            try:
+                enemy_now = await self.bot.pw_client.get_nation(api_key, int(room["enemy_nation_id"]))
+            except Exception as exc:
+                log.warning("could not load enemy %s for the military line: %s",
+                            room["enemy_nation_id"], str(exc)[:150])
+            newest_id = int(batch[-1][1]["id"])
+
             posted: list[int] = []
             step = attacks.MAX_EMBEDS_PER_MESSAGE
             for start in range(0, len(batch), step):
                 chunk = batch[start:start + step]
                 try:
-                    await channel.send(embeds=[self._attack_embed(w, a) for w, a in chunk])
+                    await channel.send(embeds=[
+                        self._attack_embed(w, a, enemy_now if int(a["id"]) == newest_id else None)
+                        for w, a in chunk
+                    ])
                 except discord.HTTPException:
                     log.exception("could not post attacks in room %s; will retry", channel.id)
                     break

@@ -56,8 +56,8 @@ class DescribeTests(unittest.TestCase):
         text = "\n".join(lines)
         self.assertIn("Immense Triumph", text)
         self.assertIn("$1,500,000", text)
-        self.assertIn("100 soldiers, 5 tanks", text)
-        self.assertIn("400 soldiers", text)
+        self.assertIn("**Ours lost:** 100 soldiers, 5 tanks", text)
+        self.assertIn("**Enemy lost:** 400 soldiers", text)
 
     def test_enemy_attack_on_us_is_not_ours(self):
         a = atk(2, 1, att_id=900, def_id=1)
@@ -69,6 +69,51 @@ class DescribeTests(unittest.TestCase):
         title, lines, _ = attacks.describe_attack(war(), a, url)
         self.assertIn("Fortify", title)
         self.assertEqual(len(lines), 2)  # actor line + time
+
+
+class LossTests(unittest.TestCase):
+    def text(self, kind, **kw):
+        a = atk(1, 1, type=kind, success=2, **kw)
+        return "\n".join(attacks.describe_attack(war("offense"), a, url)[1])
+
+    def test_airstrike_shows_both_sides_even_when_zero(self):
+        t = self.text("AIRVINFRA", attcas1=0, defcas1=0, infradestroyed=15.12)
+        self.assertIn("**Ours lost:** no losses", t)
+        self.assertIn("**Enemy lost:** no losses", t)
+        self.assertIn("**Infra destroyed:** 15.12", t)
+
+    def test_airstrike_targeting_units(self):
+        t = self.text("AIRVTANKS", attcas1=12, defcas1=8, defcas2=140)
+        self.assertIn("**Ours lost:** 12 aircraft", t)
+        self.assertIn("**Enemy lost:** 8 aircraft, 140 tanks", t)
+
+    def test_naval(self):
+        t = self.text("NAVAL", attcas1=2, defcas1=3)
+        self.assertIn("**Ours lost:** 2 ships", t)
+        self.assertIn("**Enemy lost:** 3 ships", t)
+
+    def test_missing_casualty_fields_show_no_loss_lines(self):
+        self.assertNotIn("lost:", self.text("AIRVINFRA"))
+
+    def test_missile_has_no_unit_losses(self):
+        self.assertNotIn("lost:", self.text("MISSILE", attcas1=0, defcas1=0))
+
+    def test_enemy_military_now(self):
+        a = atk(1, 1, success=3)
+        now = {"nation_name": "Enemy", "soldiers": 12300, "tanks": 450, "aircraft": 210,
+               "ships": 30, "missiles": 4, "nukes": 0}
+        t = "\n".join(attacks.describe_attack(war("offense"), a, url, enemy_now=now)[1])
+        self.assertIn("**Enemy military now:** `12,300", t)
+        self.assertIn(attacks.military_text(now), t)
+        self.assertIn(" 4 ", attacks.military_text(now) + " ")  # missiles shown only when > 0
+        plain = "\n".join(attacks.describe_attack(war("offense"), a, url)[1])
+        self.assertNotIn("military now", plain)
+
+    def test_enemy_military_label_when_enemy_attacks_us(self):
+        a = atk(2, 1, att_id=900, def_id=1, success=1)
+        now = {"nation_name": "Enemy", "soldiers": 1, "tanks": 2, "aircraft": 3, "ships": 4}
+        t = "\n".join(attacks.describe_attack(war("offense"), a, url, enemy_now=now)[1])
+        self.assertIn("**Enemy military now:**", t)
 
 
 class FakeClient:

@@ -106,45 +106,69 @@ def _num(value: object) -> float:
         return 0.0
 
 
-def _losses(attack: dict, kind: str) -> tuple[list[str], list[str]]:
-    """(attacker losses, defender losses) as readable strings."""
+_UNIT_LOSS_KINDS = ("GROUND", "AIR", "NAVAL")
+_CASUALTY_KEYS = ("attcas1", "attcas2", "defcas1", "defcas2")
+
+
+def _fmt_units(pairs: list[tuple[int, str]]) -> str:
+    parts = [f"{amount:,} {unit}" for amount, unit in pairs if amount]
+    return ", ".join(parts) if parts else "no losses"
+
+
+def _losses(attack: dict, kind: str) -> tuple[str, str] | None:
+    """(attacker losses, defender losses) as text, or None when the attack type has
+    no unit losses or the API did not give casualty fields."""
+    if not kind.startswith(_UNIT_LOSS_KINDS):
+        return None
+    if not any(key in attack for key in _CASUALTY_KEYS):
+        return None
     a1, a2 = int(_num(attack.get("attcas1"))), int(_num(attack.get("attcas2")))
     d1, d2 = int(_num(attack.get("defcas1"))), int(_num(attack.get("defcas2")))
-    attacker_lost: list[str] = []
-    defender_lost: list[str] = []
     if kind == "GROUND":
-        pairs = (
-            (a1, "soldiers", attacker_lost),
-            (a2, "tanks", attacker_lost),
-            (d1, "soldiers", defender_lost),
-            (d2, "tanks", defender_lost),
-        )
-    elif kind.startswith("AIR"):
-        extra = {"AIRVTANKS": "tanks", "AIRVSOLDIERS": "soldiers", "AIRVSHIPS": "ships"}.get(kind)
-        pairs = [(a1, "aircraft", attacker_lost), (d1, "aircraft", defender_lost)]
-        if extra:
-            pairs.append((d2, extra, defender_lost))
-    elif kind.startswith("NAVAL"):
-        pairs = ((a1, "ships", attacker_lost), (d1, "ships", defender_lost))
-    else:
-        pairs = ()
-    for amount, unit, bucket in pairs:
-        if amount:
-            bucket.append(f"{amount:,} {unit}")
-    return attacker_lost, defender_lost
+        return _fmt_units([(a1, "soldiers"), (a2, "tanks")]), _fmt_units([(d1, "soldiers"), (d2, "tanks")])
+    if kind.startswith("AIR"):
+        targeted = {"AIRVTANKS": "tanks", "AIRVSOLDIERS": "soldiers", "AIRVSHIPS": "ships"}.get(kind)
+        defender = [(d1, "aircraft")]
+        if targeted:
+            defender.append((d2, targeted))
+        return _fmt_units([(a1, "aircraft")]), _fmt_units(defender)
+    return _fmt_units([(a1, "ships")]), _fmt_units([(d1, "ships")])  # NAVAL*
+
+
+def military_text(nation: dict) -> str:
+    """Current military of a nation, e.g. `12,300 💂 | 450 ⚙️ | 210 ✈️ | 30 🚢`."""
+    parts = [
+        f"{int(_num(nation.get('soldiers'))):,} 💂",
+        f"{int(_num(nation.get('tanks'))):,} ⚙️",
+        f"{int(_num(nation.get('aircraft'))):,} ✈️",
+        f"{int(_num(nation.get('ships'))):,} 🚢",
+    ]
+    missiles, nukes = int(_num(nation.get("missiles"))), int(_num(nation.get("nukes")))
+    if missiles:
+        parts.append(f"{missiles:,} 🚀")
+    if nukes:
+        parts.append(f"{nukes:,} ☢️")
+    return "`" + " | ".join(parts) + "`"
 
 
 def describe_attack(
-    war: dict, attack: dict, nation_url: Callable[[object], str]
+    war: dict,
+    attack: dict,
+    nation_url: Callable[[object], str],
+    enemy_now: dict | None = None,
 ) -> tuple[str, list[str], bool]:
-    """(title, description lines, is_our_attack) for one attack."""
+    """(title, description lines, is_our_attack) for one attack.
+
+    `enemy_now` (optional) is the enemy nation's CURRENT data; when given, its
+    total military is appended. The cog passes it for the newest attack only.
+    """
     attacker = war.get("attacker") or {}
     defender = war.get("defender") or {}
     if str(attack.get("att_id")) == str(attacker.get("id")):
         actor, target = attacker, defender
     else:
         actor, target = defender, attacker
-    _, our_nation = enemy_and_ours(war)
+    enemy, our_nation = enemy_and_ours(war)
     ours = str(actor.get("id")) == str(our_nation.get("id"))
 
     def link(n: dict) -> str:
@@ -175,14 +199,25 @@ def describe_attack(
             lines.append(f"**Cash looted:** ${money:,.0f}")
         if loot_info:
             lines.append(f"**Details:** {loot_info[:500]}")
-        attacker_lost, defender_lost = _losses(attack, kind)
-        if attacker_lost:
-            lines.append("**Attacker lost:** " + ", ".join(attacker_lost))
-        if defender_lost:
-            lines.append("**Defender lost:** " + ", ".join(defender_lost))
+
+        losses = _losses(attack, kind)
+        if losses:
+            lines.append(f"**{actor.get('nation_name', 'Attacker')} lost:** {losses[0]}")
+            lines.append(f"**{target.get('nation_name', 'Defender')} lost:** {losses[1]}")
+
         infra = _num(attack.get("infradestroyed"))
         if infra:
             lines.append(f"**Infra destroyed:** {infra:,.2f}")
+        improvements = int(_num(attack.get("improvementslost")))
+        if improvements:
+            lines.append(f"**Improvements destroyed:** {improvements}")
+        resistance = int(_num(attack.get("resistance_eliminated")))
+        if resistance:
+            lines.append(f"**Resistance removed:** {resistance}")
+
+    if enemy_now:
+        name = enemy_now.get("nation_name") or enemy.get("nation_name") or "Enemy"
+        lines.append(f"**{name} military now:** {military_text(enemy_now)}")
 
     when = parse_attack_time(attack.get("date"))
     if when:

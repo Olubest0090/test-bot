@@ -23,6 +23,8 @@ OPTIONAL_FIELDS = (
     "moneystolen",
     "loot_info",
     "infradestroyed",
+    "improvementslost",
+    "resistance_eliminated",
     "attcas1",
     "attcas2",
     "defcas1",
