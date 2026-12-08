@@ -36,38 +36,84 @@ class RankTests(unittest.TestCase):
             nation(4, soldiers=0, tanks=0, infra=(9999,), vm=12),                 # vacation mode
         ]
 
-    def ids(self, rows):
-        return [n["id"] for n in rows]
+    def ids(self, result):
+        return [n["id"] for n in result["top"]]
 
     def test_weak_ground_lowest_first(self):
-        top, eligible, skipped = targets.rank_targets(self.members, "weak_ground")
-        self.assertEqual(self.ids(top), [2, 1, 3])
-        self.assertEqual((eligible, skipped), (3, 1))
+        r = targets.rank_targets(self.members, "weak_ground")
+        self.assertEqual(self.ids(r), [2, 1, 3])
+        self.assertEqual(r["eligible"], 3)
+        self.assertEqual(r["excluded"], {targets.REASON_VMODE: 1})
 
     def test_high_infra_highest_first_and_vacation_skipped(self):
-        top, _, _ = targets.rank_targets(self.members, "high_infra")
-        self.assertEqual(self.ids(top), [2, 1, 3])  # nation 4 has 9999 infra but is in VM
+        r = targets.rank_targets(self.members, "high_infra")
+        self.assertEqual(self.ids(r), [2, 1, 3])  # nation 4 has 9999 infra but is in VM
 
     def test_strong_military_highest_first(self):
-        top, _, _ = targets.rank_targets(self.members, "strong_military")
-        self.assertEqual(self.ids(top)[0], 3)
+        self.assertEqual(self.ids(targets.rank_targets(self.members, "strong_military"))[0], 3)
 
     def test_no_criterion_sorts_by_score(self):
         rows = [nation(1, score=10), nation(2, score=500), nation(3, score=70)]
-        top, _, _ = targets.rank_targets(rows)
-        self.assertEqual(self.ids(top), [2, 3, 1])
+        self.assertEqual(self.ids(targets.rank_targets(rows)), [2, 3, 1])
 
     def test_limit_and_unknown_criterion(self):
         rows = [nation(i) for i in range(1, 30)]
-        top, eligible, _ = targets.rank_targets(rows, "high_infra")
-        self.assertEqual((len(top), eligible), (10, 29))
+        r = targets.rank_targets(rows, "high_infra")
+        self.assertEqual((len(r["top"]), r["eligible"]), (10, 29))
         with self.assertRaises(ValueError):
             targets.rank_targets(rows, "bogus")
 
     def test_ties_are_stable_by_id(self):
         rows = [nation(5), nation(2), nation(9)]
-        top, _, _ = targets.rank_targets(rows, "weak_ground")
-        self.assertEqual(self.ids(top), [2, 5, 9])
+        self.assertEqual(self.ids(targets.rank_targets(rows, "weak_ground")), [2, 5, 9])
+
+
+class WarRangeTests(unittest.TestCase):
+    """The caller's war range is 75%-250% of their own score."""
+
+    def ids(self, result):
+        return [n["id"] for n in result["top"]]
+
+    def test_range_bounds_for_score_1000(self):
+        rows = [nation(1, score=749), nation(2, score=750), nation(3, score=2500), nation(4, score=2501)]
+        r = targets.rank_targets(rows, None, my_score=1000)
+        self.assertEqual(sorted(self.ids(r)), [2, 3])
+        self.assertEqual(r["excluded"], {targets.REASON_RANGE: 2})
+
+    def test_without_a_score_nothing_is_range_filtered(self):
+        rows = [nation(1, score=1), nation(2, score=99999)]
+        self.assertEqual(len(targets.rank_targets(rows)["top"]), 2)
+
+    def test_beige_nations_are_skipped(self):
+        rows = [nation(1, beige_turns=24), nation(2, beige_turns=0), nation(3)]
+        r = targets.rank_targets(rows, None, my_score=1000)
+        self.assertEqual(sorted(self.ids(r)), [2, 3])
+        self.assertEqual(r["excluded"], {targets.REASON_BEIGE: 1})
+
+    def test_full_defensive_slots_are_skipped(self):
+        busy = [{"id": i, "turns_left": 5} for i in range(3)]
+        expired = [{"id": i, "turns_left": 0} for i in range(3)]
+        rows = [nation(1, defensive_wars=busy), nation(2, defensive_wars=busy[:2]),
+                nation(3, defensive_wars=expired)]
+        r = targets.rank_targets(rows, None, my_score=1000)
+        self.assertEqual(sorted(self.ids(r)), [2, 3])
+        self.assertEqual(r["excluded"], {targets.REASON_SLOTS: 1})
+
+    def test_first_reason_wins_and_counts_add_up(self):
+        rows = [nation(1, vm=5, beige_turns=3, score=5), nation(2, beige_turns=3), nation(3, score=5), nation(4)]
+        r = targets.rank_targets(rows, None, my_score=1000)
+        self.assertEqual(r["excluded"], {targets.REASON_VMODE: 1, targets.REASON_BEIGE: 1, targets.REASON_RANGE: 1})
+        self.assertEqual(self.ids(r), [4])
+
+    def test_nobody_in_range(self):
+        r = targets.rank_targets([nation(1, score=10)], "weak_ground", my_score=5000)
+        self.assertEqual((r["top"], r["eligible"]), ([], 0))
+
+    def test_summary_and_range_text(self):
+        self.assertEqual(targets.summarize_excluded({}), "")
+        text = targets.summarize_excluded({targets.REASON_BEIGE: 3, targets.REASON_RANGE: 5})
+        self.assertEqual(text, "5 outside your war range, 3 beige")
+        self.assertEqual(targets.format_range(1000), "750–2,500")
 
 
 class DescribeTests(unittest.TestCase):
@@ -78,11 +124,7 @@ class DescribeTests(unittest.TestCase):
         self.assertIn("Infra 4,000 (avg 2,000)", text)
         self.assertIn("ground 180", text)
 
-    def test_flags(self):
-        busy = nation(7, beige_turns=12, defensive_wars=[{"id": 1, "turns_left": 5}] * 3)
-        text = targets.describe_target(busy, 2)
-        self.assertIn("beige 12", text)
-        self.assertIn("defensive slots full", text)
+    def test_defending_flag(self):
         some = nation(8, defensive_wars=[{"id": 1, "turns_left": 5}])
         self.assertIn("defending 1/3", targets.describe_target(some, 3))
         ended = nation(9, defensive_wars=[{"id": 1, "turns_left": 0}])
