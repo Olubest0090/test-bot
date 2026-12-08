@@ -22,8 +22,7 @@ from discord.ext import commands
 
 from utils import attack_state, attacks, database, embeds
 from utils.backfill import MAX_BACKFILL_ATTACKS, plan_backfill
-from utils.pw_api import PWApiError
-from utils.pw_attacks import fetch_war_attacks
+from utils.pw_warattacks import load_attacks
 
 log = logging.getLogger("test-bot.backfill")
 
@@ -105,14 +104,10 @@ class Backfill(commands.Cog):
             ), ephemeral=True)
             return
 
-        loaded_by_war: dict[int, list[dict]] = {}
-        failed: list[str] = []
-        for war_id in wars_by_id:
-            try:
-                loaded_by_war[war_id] = await fetch_war_attacks(self.bot.pw_client, api_key, war_id)
-            except PWApiError as exc:
-                log.warning("backfill: could not load attacks for war %s: %s", war_id, str(exc)[:200])
-                failed.append(f"war {war_id}: {str(exc)[:120]}")
+        # Both routes are asked on purpose, so the summary shows which one works.
+        loaded = await load_attacks(self.bot.pw_client, api_key, list(wars_by_id), cross_check=True)
+        loaded_by_war = loaded["attacks"]
+        failed = [f"war {war_id}: could not be loaded" for war_id in loaded["failed"]]
 
         all_ids = [int(a["id"]) for items in loaded_by_war.values() for a in items if a.get("id") is not None]
         seen = await attack_state.seen_among(guild.id, all_ids)
@@ -155,7 +150,11 @@ class Backfill(commands.Cog):
         for war_id, info in plan["per_war"].items():
             newest = info["newest"].strftime("%d %b %H:%M UTC") if info["newest"] else "none"
             lines.append(f"War {war_id}: **{info['loaded']}** attack(s) from the API, newest {newest}")
-        lines += [f"War {f}" for f in failed]
+        lines += failed
+        counts = loaded["counts"]
+        route = " · ".join(f"{name}: **{n}**" for name, n in counts.items()) or "none worked"
+        lines += ["", f"Routes checked (attacks found): {route}"]
+        lines += [f"{name} error: {text[:150]}" for name, text in loaded["errors"].items()]
         lines += [
             "",
             f"In the window: **{stats['in_window']}** · already posted: **{stats['already_posted']}** · "
