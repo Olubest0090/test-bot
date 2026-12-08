@@ -33,6 +33,7 @@ from discord.ext import commands, tasks
 from utils import attack_state, attacks, database, embeds, war_end, war_rooms
 from utils.nations import nation_block, nation_url, war_url
 from utils.pw_api import PWApiError
+from utils.pw_attack_batch import fetch_attacks_for_wars
 from utils.pw_attacks import fetch_war_attacks
 
 log = logging.getLogger("test-bot.warroom")
@@ -343,6 +344,19 @@ class Warroom(commands.Cog):
             budget -= 1
             await self._report_war_end(guild, api_key, rooms_by_enemy, tracked, war_id)
 
+        # The attacks of every war that has a room, loaded in a few batched requests.
+        # (One request per war used to run out of the per-cycle budget on busy servers,
+        # so rooms at the end of the list never got their attacks.)
+        war_ids = {
+            int(w["id"])
+            for enemy_id, enemy_wars in wars_by_enemy.items()
+            if enemy_id in rooms_by_enemy
+            for w in enemy_wars
+        }
+        attacks_by_war, failed_wars = await fetch_attacks_for_wars(self.bot.pw_client, api_key, war_ids)
+        log.info("attack feed guild %s: %d room(s), %d war(s) with a room, %d loaded, %d failed",
+                 guild.id, len(rooms), len(war_ids), len(attacks_by_war), len(failed_wars))
+
         for room in rooms:
             room_wars = wars_by_enemy.get(int(room["enemy_nation_id"]))
             if not room_wars:
@@ -361,21 +375,18 @@ class Warroom(commands.Cog):
             #    the war-end report so it is never posted twice.
             fresh: list[tuple[dict, dict]] = []
             for war in room_wars:
-                if budget <= 0:
-                    break
-                budget -= 1
-                try:
-                    loaded = await fetch_war_attacks(self.bot.pw_client, api_key, int(war["id"]))
-                except PWApiError as exc:
-                    log.warning("could not load attacks for war %s: %s", war.get("id"), str(exc)[:200])
-                    continue
+                loaded = attacks_by_war.get(int(war["id"]))
+                if loaded is None:
+                    continue  # could not be loaded this cycle (already logged); retried next cycle
                 ids = [int(a["id"]) for a in loaded if a.get("id") is not None]
                 seen = await attack_state.seen_among(guild.id, ids)
-                fresh.extend(
-                    (war, a)
-                    for a in attacks.fresh_attacks(loaded, now=now, seen_ids=seen)
+                new = [
+                    a for a in attacks.fresh_attacks(loaded, now=now, seen_ids=seen)
                     if str(a.get("type") or "").upper() not in attacks.LOOT_TYPES
-                )
+                ]
+                log.info("war %s: %d attack(s) loaded, %d already posted, %d new",
+                         war.get("id"), len(loaded), len(seen), len(new))
+                fresh.extend((war, a) for a in new)
 
             if not fresh:
                 continue
@@ -405,6 +416,8 @@ class Warroom(commands.Cog):
                     log.exception("could not post attacks in room %s; will retry", channel.id)
                     break
                 posted.extend(int(a["id"]) for _w, a in chunk)
+            if posted:
+                log.info("posted %d attack(s) in room %s", len(posted), channel.id)
             await attack_state.mark_seen(guild.id, posted)
 
     # ------------------------------------------------------------------
