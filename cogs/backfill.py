@@ -23,6 +23,7 @@ from discord.ext import commands
 
 from utils import attack_state, attacks, database, embeds
 from utils.backfill import MAX_BACKFILL_ATTACKS, plan_backfill
+from utils.pw_schema import fetch_attack_sample, fetch_warattack_fields
 from utils.pw_warattacks import load_attacks
 
 log = logging.getLogger("test-bot.backfill")
@@ -31,6 +32,23 @@ log = logging.getLogger("test-bot.backfill")
 class Backfill(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+
+    async def _schema_probe(self, api_key: str, war_id: int) -> str:
+        """Which fields the API offers on an attack, and the newest attack with all of them."""
+        try:
+            names = await fetch_warattack_fields(self.bot.pw_client, api_key)
+        except Exception as exc:
+            return f"Schema probe failed: {str(exc)[:300]}"
+        lines = [f"WarAttack fields the API offers ({len(names)}):", ", ".join(names)[:1500]]
+        try:
+            sample = await fetch_attack_sample(self.bot.pw_client, api_key, war_id, names)
+        except Exception as exc:
+            lines.append(f"Could not load a sample with every field: {str(exc)[:300]}")
+        else:
+            if sample:
+                lines += ["", "Newest attack, every field:", "```json",
+                          json.dumps(sample[0], sort_keys=True, default=str)[:1600], "```"]
+        return "\n".join(lines)
 
     @app_commands.command(name="backfill", description="Post a war room's attacks from the last few hours")
     @app_commands.describe(
@@ -188,6 +206,11 @@ class Backfill(commands.Cog):
 
         embed = embeds.info("Backfill", "\n".join(lines)[:4000])
         await interaction.followup.send(embed=embed, ephemeral=True)
+
+        if debug:
+            war_for_probe = int(newest[0]["war_id"]) if newest and newest[0].get("war_id") else next(iter(wars_by_id))
+            probe = await self._schema_probe(api_key, war_for_probe)
+            await interaction.followup.send(embed=embeds.info("API fields", probe[:4000]), ephemeral=True)
 
 
 async def setup(bot: commands.Bot):
