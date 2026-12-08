@@ -36,6 +36,11 @@ OPTIONAL_FIELDS = (
     "infradestroyed", "infra_destroyed",
     "improvementslost", "improvements_lost",
     "aircraft_killed_by_tanks",
+    # where the TEST server really keeps unit losses (attcas1/2 and defcas1/2 are always 0 there)
+    "att_soldiers_lost", "def_soldiers_lost", "att_tanks_lost", "def_tanks_lost",
+    "att_aircraft_lost", "def_aircraft_lost", "att_ships_lost", "def_ships_lost",
+    "att_missiles_lost", "def_missiles_lost", "att_nukes_lost", "def_nukes_lost",
+    "money_looted",
 )
 # API name -> the name utils/attacks.py reads
 ALIASES = {

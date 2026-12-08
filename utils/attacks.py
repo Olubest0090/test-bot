@@ -115,11 +115,28 @@ def _fmt_units(pairs: list[tuple[int, str]]) -> str:
     return ", ".join(parts) if parts else "no losses"
 
 
+_LOSS_UNITS = ("soldiers", "tanks", "aircraft", "ships", "missiles", "nukes")
+
+
+def _explicit_losses(attack: dict) -> tuple[list[tuple[int, str]], list[tuple[int, str]]] | None:
+    """Per-unit losses from att_<unit>_lost / def_<unit>_lost, or None when the API gave none
+    of those fields (a null value counts as "not given")."""
+    keys = [f"{side}_{unit}_lost" for side in ("att", "def") for unit in _LOSS_UNITS]
+    if all(attack.get(key) is None for key in keys):
+        return None
+    attacker = [(int(_num(attack.get(f"att_{unit}_lost"))), unit) for unit in _LOSS_UNITS]
+    defender = [(int(_num(attack.get(f"def_{unit}_lost"))), unit) for unit in _LOSS_UNITS]
+    return attacker, defender
+
+
 def _losses(attack: dict, kind: str) -> tuple[str, str] | None:
     """(attacker losses, defender losses) as text, or None when the attack type has
     no unit losses or the API did not give casualty fields."""
     if not kind.startswith(_UNIT_LOSS_KINDS):
         return None
+    explicit = _explicit_losses(attack)
+    if explicit is not None:
+        return _fmt_units(explicit[0]), _fmt_units(explicit[1])
     # A casualty field that is present but null means "not recorded", which is not the same as "no losses".
     if all(attack.get(key) is None for key in _CASUALTY_KEYS):
         return None
