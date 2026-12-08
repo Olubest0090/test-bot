@@ -1,0 +1,182 @@
+"""
+/backfill [hours] [repost] [channel] — post a war room's attacks from the last few hours.
+
+Use it to check the live feed: run it inside a war room and the attacks of that room's
+active wars from the last `hours` (default 2) are posted, oldest first, after a short
+"Backfill" line. Attacks already marked as posted are skipped unless `repost` is on.
+The private summary shows how many attacks the API returned per war, so it is clear
+whether a missing post is an API problem or a posting problem.
+
+Only ACTIVE wars are covered (a finished war's attacks cannot be found from here).
+Everything posted is recorded as posted, so the live feed will not repeat it.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from utils import attack_state, attacks, database, embeds
+from utils.backfill import MAX_BACKFILL_ATTACKS, plan_backfill
+from utils.pw_api import PWApiError
+from utils.pw_attacks import fetch_war_attacks
+
+log = logging.getLogger("test-bot.backfill")
+
+
+class Backfill(commands.Cog):
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+
+    @app_commands.command(name="backfill", description="Post a war room's attacks from the last few hours")
+    @app_commands.describe(
+        hours="How many hours back (1-24, default 2)",
+        repost="Also post attacks that are already marked as posted",
+        channel="War room to fill (default: this channel)",
+    )
+    async def backfill(
+        self,
+        interaction: discord.Interaction,
+        hours: app_commands.Range[int, 1, 24] = 2,
+        repost: bool = False,
+        channel: discord.TextChannel | None = None,
+    ):
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                embed=embeds.error("Server only", "Use this in a server."), ephemeral=True
+            )
+            return
+        if not await database.user_has_gov_role(interaction.guild_id, interaction.user):
+            await interaction.response.send_message(
+                embed=embeds.error("Permission Denied", "Only Admins and government roles can use `/backfill`."),
+                ephemeral=True,
+            )
+            return
+
+        target = channel or interaction.channel
+        room = await database.get_war_room_by_channel(target.id)
+        if not room:
+            await interaction.response.send_message(
+                embed=embeds.error("Not a war room", "Run this inside a war room, or pick one with `channel:`."),
+                ephemeral=True,
+            )
+            return
+
+        api_key = await database.get_api_key(interaction.guild_id)
+        alliance_id = await database.get_alliance_id(interaction.guild_id)
+        warroom = self.bot.get_cog("Warroom")
+        if not api_key or not alliance_id or warroom is None:
+            await interaction.response.send_message(
+                embed=embeds.error("Not Configured", "Set `/setup apikey` and `/setup alliance` first."),
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        enemy_id = int(room["enemy_nation_id"])
+
+        try:
+            wars = await self.bot.pw_client.get_active_wars(api_key, alliance_id, fresh=True)
+        except Exception as exc:
+            log.exception("backfill: could not load wars")
+            await interaction.followup.send(embed=embeds.error("API Error", f"```{str(exc)[:1500]}```"), ephemeral=True)
+            return
+
+        wars_by_id: dict[int, dict] = {}
+        for war in wars:
+            if str(war.get("_our_position") or "").upper() == "APPLICANT":
+                continue
+            if attacks.is_internal_war(war, alliance_id):
+                continue
+            enemy, _ours = attacks.enemy_and_ours(war)
+            if enemy.get("id") and int(enemy["id"]) == enemy_id:
+                wars_by_id[int(war["id"])] = war
+
+        if not wars_by_id:
+            await interaction.followup.send(embed=embeds.error(
+                "No active war",
+                "Our alliance has no active war with this room's enemy right now. "
+                "`/backfill` only covers active wars.",
+            ), ephemeral=True)
+            return
+
+        loaded_by_war: dict[int, list[dict]] = {}
+        failed: list[str] = []
+        for war_id in wars_by_id:
+            try:
+                loaded_by_war[war_id] = await fetch_war_attacks(self.bot.pw_client, api_key, war_id)
+            except PWApiError as exc:
+                log.warning("backfill: could not load attacks for war %s: %s", war_id, str(exc)[:200])
+                failed.append(f"war {war_id}: {str(exc)[:120]}")
+
+        all_ids = [int(a["id"]) for items in loaded_by_war.values() for a in items if a.get("id") is not None]
+        seen = await attack_state.seen_among(guild.id, all_ids)
+        plan = plan_backfill(
+            loaded_by_war, wars_by_id,
+            now=datetime.now(timezone.utc), hours=hours, seen_ids=seen, repost=repost,
+        )
+        batch = plan["attacks"]
+
+        posted: list[int] = []
+        post_error = None
+        if batch:
+            enemy_now = None
+            try:
+                enemy_now = await self.bot.pw_client.get_nation(api_key, enemy_id)
+            except Exception as exc:
+                log.warning("backfill: could not load enemy %s for the military line: %s", enemy_id, str(exc)[:150])
+            newest_id = int(batch[-1][1]["id"])
+            try:
+                await target.send(
+                    f"📜 **Backfill** — attacks from the last {hours}h (requested by {interaction.user.mention}).",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                step = attacks.MAX_EMBEDS_PER_MESSAGE
+                for start in range(0, len(batch), step):
+                    chunk = batch[start:start + step]
+                    await target.send(embeds=[
+                        warroom._attack_embed(w, a, enemy_now if int(a["id"]) == newest_id else None)
+                        for w, a in chunk
+                    ])
+                    posted.extend(int(a["id"]) for _w, a in chunk)
+            except discord.HTTPException as exc:
+                log.exception("backfill: could not post in %s", target.id)
+                post_error = f"Discord refused a message: {str(exc)[:200]}"
+            await attack_state.mark_seen(guild.id, posted)
+        log.info("backfill in %s: %s, posted %d", target.id, plan["stats"], len(posted))
+
+        stats = plan["stats"]
+        lines = [f"Room: {target.mention} · window: last **{hours}h** · {len(wars_by_id)} active war(s)", ""]
+        for war_id, info in plan["per_war"].items():
+            newest = info["newest"].strftime("%d %b %H:%M UTC") if info["newest"] else "none"
+            lines.append(f"War {war_id}: **{info['loaded']}** attack(s) from the API, newest {newest}")
+        lines += [f"War {f}" for f in failed]
+        lines += [
+            "",
+            f"In the window: **{stats['in_window']}** · already posted: **{stats['already_posted']}** · "
+            f"posted now: **{len(posted)}**",
+        ]
+        if stats["already_posted"] and not repost:
+            lines.append("Already-posted attacks were skipped. Run again with `repost: True` to post them too.")
+        if stats["loot_skipped"]:
+            lines.append(f"{stats['loot_skipped']} final-loot attack(s) are left to the war-end report.")
+        if plan["truncated"]:
+            lines.append(f"Only the newest {MAX_BACKFILL_ATTACKS} were posted ({plan['truncated']} older ones left out).")
+        if stats["loaded"] == 0 and not failed:
+            lines.append("⚠️ The API returned no attacks at all for these wars.")
+        elif stats["in_window"] == 0 and stats["loaded"]:
+            lines.append("⚠️ The API returned attacks, but none are from this time window.")
+        if post_error:
+            lines.append(f"⚠️ {post_error}")
+
+        embed = embeds.info("Backfill", "\n".join(lines)[:4000])
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+async def setup(bot: commands.Bot):
+    await bot.add_cog(Backfill(bot))
