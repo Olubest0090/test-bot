@@ -13,6 +13,7 @@ Everything posted is recorded as posted, so the live feed will not repeat it.
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timezone
 
@@ -36,6 +37,7 @@ class Backfill(commands.Cog):
         hours="How many hours back (1-24, default 2)",
         repost="Also post attacks that are already marked as posted",
         channel="War room to fill (default: this channel)",
+        debug="Show the raw API data of the newest attacks (for troubleshooting)",
     )
     async def backfill(
         self,
@@ -43,6 +45,7 @@ class Backfill(commands.Cog):
         hours: app_commands.Range[int, 1, 24] = 2,
         repost: bool = False,
         channel: discord.TextChannel | None = None,
+        debug: bool = False,
     ):
         if interaction.guild is None:
             await interaction.response.send_message(
@@ -172,6 +175,16 @@ class Backfill(commands.Cog):
             lines.append("⚠️ The API returned attacks, but none are from this time window.")
         if post_error:
             lines.append(f"⚠️ {post_error}")
+
+        if debug:
+            def _when(attack: dict):
+                return (attacks.parse_attack_time(attack.get("date")) or datetime.min.replace(tzinfo=timezone.utc),
+                        int(attack.get("id") or 0))
+            newest = sorted((a for items in loaded_by_war.values() for a in items), key=_when, reverse=True)[:2]
+            for attack in newest:
+                lines += ["", "```json", json.dumps(attack, sort_keys=True, default=str)[:900], "```"]
+            if not newest:
+                lines += ["", "No attacks to show."]
 
         embed = embeds.info("Backfill", "\n".join(lines)[:4000])
         await interaction.followup.send(embed=embed, ephemeral=True)

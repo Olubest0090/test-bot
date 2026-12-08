@@ -120,12 +120,17 @@ def _losses(attack: dict, kind: str) -> tuple[str, str] | None:
     no unit losses or the API did not give casualty fields."""
     if not kind.startswith(_UNIT_LOSS_KINDS):
         return None
-    if not any(key in attack for key in _CASUALTY_KEYS):
+    # A casualty field that is present but null means "not recorded", which is not the same as "no losses".
+    if all(attack.get(key) is None for key in _CASUALTY_KEYS):
         return None
     a1, a2 = int(_num(attack.get("attcas1"))), int(_num(attack.get("attcas2")))
     d1, d2 = int(_num(attack.get("defcas1"))), int(_num(attack.get("defcas2")))
     if kind == "GROUND":
-        return _fmt_units([(a1, "soldiers"), (a2, "tanks")]), _fmt_units([(d1, "soldiers"), (d2, "tanks")])
+        tank_air_kills = int(_num(attack.get("aircraft_killed_by_tanks")))
+        return (
+            _fmt_units([(a1, "soldiers"), (a2, "tanks")]),
+            _fmt_units([(d1, "soldiers"), (d2, "tanks"), (tank_air_kills, "aircraft")]),
+        )
     if kind.startswith("AIR"):
         targeted = {"AIRVTANKS": "tanks", "AIRVSOLDIERS": "soldiers", "AIRVSHIPS": "ships"}.get(kind)
         defender = [(d1, "aircraft")]
