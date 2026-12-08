@@ -184,7 +184,7 @@ class StaticChecks(unittest.TestCase):
     def test_slash_command_rules(self):
         """Things discord.py rejects at load/sync time: duplicate names, bad describe() names, long text."""
         expected = {
-            ("", "link"), ("", "unlink"), ("", "whois"), ("", "who"), ("", "advise"), ("", "counter"),
+            ("", "link"), ("", "unlink"), ("", "whois"), ("", "who"), ("", "advise"), ("", "counter"), ("", "backfill"),
             ("setup", "alliance"), ("setup", "apikey"), ("setup", "role"), ("setup", "status"), ("setup", "check"),
             ("alerts", "channel"), ("alerts", "list"), ("alerts", "refresh"),
             ("warroom", "create"), ("warroom", "close"), ("warroom", "auto"), ("warroom", "list"), ("warroom", "sync"),
