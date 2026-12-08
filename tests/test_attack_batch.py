@@ -1,103 +1,61 @@
 import unittest
 
-from utils import pw_attacks
-from utils.pw_api import PWApiClient, PWApiError
-from utils.pw_attack_batch import BATCH_SIZE, build_batch_query, fetch_attacks_for_wars
+from tests.test_warattacks import FakeClient, direct_ok, nested_ok, reset, row
+from utils import pw_attack_batch as batch
+from utils.pw_api import PWApiError
 
 
-class FakeClient(PWApiClient):
-    def __init__(self, script):
-        super().__init__(session=None)
-        self.script = list(script)
-        self.calls = []
-
-    async def _query(self, api_key, query, variables=None):
-        self.calls.append((query, variables))
-        item = self.script.pop(0)
-        if isinstance(item, Exception):
-            raise item
-        return item
-
-
-def war(war_id, *attack_ids):
-    return {"id": war_id, "attacks": [{"id": i, "date": "2026-12-08 06:27:00", "type": "GROUND",
-                                       "att_id": 1, "def_id": 2} for i in attack_ids]}
-
-
-class BatchTests(unittest.IsolatedAsyncioTestCase):
+class AdaptiveFeedTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        pw_attacks._DROPPED.clear()
-        pw_attacks._BAD_ARGS.clear()
+        reset()
+        batch._MODE.update({"cross": False, "last_probe": None})
+        self.clock = [1000.0]
+        batch._now = lambda: self.clock[0]
 
     def tearDown(self):
-        pw_attacks._DROPPED.clear()
-        pw_attacks._BAD_ARGS.clear()
+        import time
+        batch._now = time.monotonic
+        reset()
+        batch._MODE.update({"cross": False, "last_probe": None})
 
-    async def test_many_wars_need_one_request(self):
-        c = FakeClient([{"wars": {"data": [war(1, 10), war(2, 20, 21), war(3)]}}])
-        loaded, failed = await fetch_attacks_for_wars(c, "k", [3, 1, 2])
-        self.assertEqual(len(c.calls), 1)
-        self.assertEqual(c.calls[0][1], {"id": [1, 2, 3]})
-        self.assertIn("first: 3", c.calls[0][0])
-        self.assertEqual({k: [a["id"] for a in v] for k, v in loaded.items()}, {1: [10], 2: [20, 21], 3: []})
+    async def test_empty_input(self):
+        c = FakeClient()
+        self.assertEqual(await batch.fetch_attacks_for_wars(c, "k", []), ({}, []))
+        self.assertEqual(c.queries, [])
+
+    async def test_one_request_for_many_wars(self):
+        c = FakeClient(direct=[direct_ok(row(1, 100), row(2, 200))])
+        attacks, failed = await batch.fetch_attacks_for_wars(c, "k", [200, 100])
+        self.assertEqual(len(c.queries), 1)
+        self.assertEqual({k: [a["id"] for a in v] for k, v in attacks.items()}, {100: [1], 200: [2]})
         self.assertEqual(failed, [])
 
-    async def test_dates_become_timezone_aware(self):
-        c = FakeClient([{"wars": {"data": [war(1, 10)]}}])
-        loaded, _ = await fetch_attacks_for_wars(c, "k", [1])
-        self.assertTrue(loaded[1][0]["date"].endswith("+00:00"))
+    async def test_direct_failure_uses_old_route(self):
+        c = FakeClient(direct=[PWApiError("nope")], nested=[nested_ok(100, 5)])
+        attacks, failed = await batch.fetch_attacks_for_wars(c, "k", [100])
+        self.assertEqual([a["id"] for a in attacks[100]], [5])
 
-    async def test_large_lists_are_split_into_batches(self):
-        ids = list(range(1, BATCH_SIZE * 2 + 2))     # 21 wars -> 3 requests
-        script = [{"wars": {"data": [war(i) for i in ids[s:s + BATCH_SIZE]]}}
-                  for s in range(0, len(ids), BATCH_SIZE)]
-        c = FakeClient(script)
-        loaded, failed = await fetch_attacks_for_wars(c, "k", ids)
-        self.assertEqual(len(c.calls), 3)
-        self.assertEqual(sorted(loaded), ids)
+    async def test_quiet_servers_are_probed_at_most_every_ten_minutes(self):
+        # direct returns nothing, the old route agrees: nothing to switch to
+        c = FakeClient(direct=[direct_ok() for _ in range(5)],
+                       nested=[nested_ok(100), nested_ok(100)])
+        await batch.fetch_attacks_for_wars(c, "k", [100])          # probes (first time)
+        self.assertEqual(len(c.queries), 3)                         # direct + probe(direct + nested)
+        await batch.fetch_attacks_for_wars(c, "k", [100])          # inside cooldown: direct only
+        self.assertEqual(len(c.queries), 4)
+        self.clock[0] += batch.PROBE_INTERVAL_SECONDS + 1
+        await batch.fetch_attacks_for_wars(c, "k", [100])          # probes again
+        self.assertEqual(len(c.queries), 7)
+        self.assertFalse(batch._MODE["cross"])
 
-    async def test_war_missing_from_response_means_no_attacks(self):
-        c = FakeClient([{"wars": {"data": [war(1, 10)]}}])
-        loaded, failed = await fetch_attacks_for_wars(c, "k", [1, 2])
-        self.assertEqual(loaded[2], [])
-        self.assertEqual(failed, [])
-
-    async def test_empty_input_makes_no_request(self):
-        c = FakeClient([])
-        self.assertEqual(await fetch_attacks_for_wars(c, "k", []), ({}, []))
-        self.assertEqual(c.calls, [])
-
-    async def test_unknown_field_is_dropped_and_retried(self):
-        err = PWApiError("[{'message': 'Cannot query field \"loot_info\" on type \"WarAttack\".'}]")
-        c = FakeClient([err, {"wars": {"data": [war(1, 10)]}}])
-        loaded, failed = await fetch_attacks_for_wars(c, "k", [1])
-        self.assertEqual(len(c.calls), 2)
-        self.assertIn("loot_info", c.calls[0][0])
-        self.assertNotIn("loot_info", c.calls[1][0])
-        self.assertIn("loot_info", pw_attacks._DROPPED)   # learned for later cycles too
-        self.assertEqual(failed, [])
-
-    async def test_unknown_days_ago_argument_is_dropped(self):
-        err = PWApiError("[{'message': 'Unknown argument \"days_ago\" on field \"wars\"'}]")
-        c = FakeClient([err, {"wars": {"data": [war(1)]}}])
-        await fetch_attacks_for_wars(c, "k", [1])
-        self.assertIn("days_ago", c.calls[0][0])
-        self.assertNotIn("days_ago", c.calls[1][0])
-
-    async def test_failed_batch_falls_back_to_one_request_per_war(self):
-        c = FakeClient([PWApiError("some other API error"),
-                        {"wars": {"data": [war(1, 10)]}},      # war 1 alone
-                        PWApiError("boom")])                    # war 2 alone fails
-        loaded, failed = await fetch_attacks_for_wars(c, "k", [1, 2])
-        self.assertEqual(len(c.calls), 3)
-        self.assertEqual([a["id"] for a in loaded[1]], [10])
-        self.assertNotIn(2, loaded)
-        self.assertEqual(failed, [2])
-
-    def test_query_shape(self):
-        q = build_batch_query(["id", "date"], 4)
-        self.assertIn("wars(id: $id, first: 4, days_ago: 0)", q)
-        self.assertIn("attacks { id date }", q)
+    async def test_mismatch_switches_to_both_routes(self):
+        c = FakeClient(direct=[direct_ok(), direct_ok(), direct_ok(row(9, 100))],
+                       nested=[nested_ok(100, 7), nested_ok(100, 7)])
+        attacks, _ = await batch.fetch_attacks_for_wars(c, "k", [100])
+        self.assertTrue(batch._MODE["cross"])
+        self.assertEqual([a["id"] for a in attacks[100]], [7])      # the probe's merged result is used
+        attacks, _ = await batch.fetch_attacks_for_wars(c, "k", [100])
+        self.assertEqual(sorted(a["id"] for a in attacks[100]), [7, 9])   # both routes now
 
 
 if __name__ == "__main__":
