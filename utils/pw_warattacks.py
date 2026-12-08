@@ -35,6 +35,7 @@ OPTIONAL_FIELDS = (
     "moneystolen", "money_stolen",
     "infradestroyed", "infra_destroyed",
     "improvementslost", "improvements_lost",
+    "aircraft_killed_by_tanks",
 )
 # API name -> the name utils/attacks.py reads
 ALIASES = {
