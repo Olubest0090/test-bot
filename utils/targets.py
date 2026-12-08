@@ -2,8 +2,9 @@
 /find enemy — pure helpers (no Discord / aiohttp imports, so they are unit-testable).
 
 Takes the members of an enemy alliance and ranks them by what the caller wants:
-weak ground, high infrastructure or strong military. Nations in vacation mode are
-left out because they cannot be attacked.
+weak ground, high infrastructure or strong military. Only nations the caller can
+actually declare on right now are listed: inside the caller's war range (75%-250%
+of their score), not in vacation mode, not beige and with a free defensive slot.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable
 
+from utils.counter_logic import MAX_DEFENSIVE_SLOTS, in_score_range, score_range
 from utils.nations import (
     _int,
     _num,
@@ -38,7 +40,11 @@ CRITERIA_HELP = {
     "strong_military": "highest total military first",
 }
 DEFAULT_LIMIT = 10
-MAX_DEFENSIVE_WARS = 3
+
+REASON_VMODE = "in vacation mode"
+REASON_BEIGE = "beige"
+REASON_SLOTS = "defensive slots full"
+REASON_RANGE = "outside your war range"
 
 
 def parse_alliance_input(text: str | None) -> tuple[str, Any]:
@@ -59,6 +65,19 @@ def ground_strength(nation: dict) -> int:
     return _int(nation.get("soldiers")) + 40 * _int(nation.get("tanks"))
 
 
+def exclusion_reason(nation: dict, my_score: float | None = None) -> str | None:
+    """None = the caller can declare on this nation. Otherwise the FIRST reason it cannot."""
+    if in_vacation(nation):
+        return REASON_VMODE
+    if _int(nation.get("beige_turns")) > 0:
+        return REASON_BEIGE
+    if "defensive_wars" in nation and len(active_wars(nation, "defensive")) >= MAX_DEFENSIVE_SLOTS:
+        return REASON_SLOTS
+    if my_score is not None and not in_score_range(my_score, nation.get("score")):
+        return REASON_RANGE
+    return None
+
+
 def _sort_value(nation: dict, criterion: str | None) -> float:
     if criterion == "weak_ground":
         return float(ground_strength(nation))          # lowest first
@@ -70,15 +89,34 @@ def _sort_value(nation: dict, criterion: str | None) -> float:
 
 
 def rank_targets(
-    members: Iterable[dict], criterion: str | None = None, limit: int = DEFAULT_LIMIT
-) -> tuple[list[dict], int, int]:
-    """(top nations, attackable total, skipped for vacation mode)."""
+    members: Iterable[dict],
+    criterion: str | None = None,
+    my_score: float | None = None,
+    limit: int = DEFAULT_LIMIT,
+) -> dict:
+    """{"top": [nations], "eligible": int, "excluded": {reason: count}}."""
     if criterion is not None and criterion not in CRITERIA:
         raise ValueError(f"Unknown criterion: {criterion}")
-    members = list(members)
-    eligible = [n for n in members if not in_vacation(n)]
-    ordered = sorted(eligible, key=lambda n: (_sort_value(n, criterion), _int(n.get("id"))))
-    return ordered[:limit], len(eligible), len(members) - len(eligible)
+    eligible: list[dict] = []
+    excluded: dict[str, int] = {}
+    for n in members:
+        reason = exclusion_reason(n, my_score)
+        if reason is None:
+            eligible.append(n)
+        else:
+            excluded[reason] = excluded.get(reason, 0) + 1
+    eligible.sort(key=lambda n: (_sort_value(n, criterion), _int(n.get("id"))))
+    return {"top": eligible[:limit], "eligible": len(eligible), "excluded": excluded}
+
+
+def summarize_excluded(excluded: dict[str, int]) -> str:
+    """'3 beige, 2 outside your war range' (biggest group first)."""
+    return ", ".join(f"{c} {r}" for r, c in sorted(excluded.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def format_range(my_score: float) -> str:
+    low, high = score_range(my_score)
+    return f"{low:,.0f}–{high:,.0f}"
 
 
 def describe_target(nation: dict, rank: int) -> str:
@@ -86,17 +124,11 @@ def describe_target(nation: dict, rank: int) -> str:
     infra = total_infra(nation)
     avg = f" (avg {infra / cities:,.0f})" if cities else ""
 
-    flags = []
-    beige = _int(nation.get("beige_turns"))
-    if beige > 0:
-        flags.append(f"🟡 beige {beige} turn(s)")
+    flag_text = ""
     if "defensive_wars" in nation:
         defending = len(active_wars(nation, "defensive"))
-        if defending >= MAX_DEFENSIVE_WARS:
-            flags.append("⛔ defensive slots full")
-        elif defending:
-            flags.append(f"defending {defending}/{MAX_DEFENSIVE_WARS}")
-    flag_text = (" · " + " · ".join(flags)) if flags else ""
+        if defending:
+            flag_text = f" · defending {defending}/{MAX_DEFENSIVE_SLOTS}"
 
     name = nation.get("nation_name", "?")
     return "\n".join([
