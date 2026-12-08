@@ -188,6 +188,7 @@ class StaticChecks(unittest.TestCase):
             ("setup", "alliance"), ("setup", "apikey"), ("setup", "role"), ("setup", "status"), ("setup", "check"),
             ("alerts", "channel"), ("alerts", "list"), ("alerts", "refresh"),
             ("warroom", "create"), ("warroom", "close"), ("warroom", "auto"), ("warroom", "list"), ("warroom", "sync"),
+            ("find", "enemy"),
         }
         found, problems = [], []
         for p in (ROOT / "cogs").glob("*.py"):

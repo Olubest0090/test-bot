@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 from utils import advice, battle_sim as sim, counter_logic as cl, nations as N
 
-NOW = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+NOW = datetime.now(timezone.utc).replace(microsecond=0)
 
 
 def iso(hours_ago):

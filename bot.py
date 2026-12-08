@@ -17,7 +17,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from utils import database
-from utils.pw_api import PWApiClient
+from utils.pw_api_safe import ThrottledPWApiClient
 
 load_dotenv()
 sys.stdout.reconfigure(line_buffering=True)
@@ -43,6 +43,8 @@ INITIAL_COGS = (
     "cogs.warroom",
     "cogs.waradvisor",
     "cogs.counter",
+    "cogs.find",
+    "cogs.roomcleanup",
 )
 
 
@@ -50,12 +52,12 @@ class TestBot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="!", intents=INTENTS)
         self.http_session: aiohttp.ClientSession | None = None
-        self.pw_client: PWApiClient | None = None
+        self.pw_client: ThrottledPWApiClient | None = None
 
     async def setup_hook(self) -> None:
         await database.init_client()
         self.http_session = aiohttp.ClientSession()
-        self.pw_client = PWApiClient(self.http_session)
+        self.pw_client = ThrottledPWApiClient(self.http_session)
 
         for cog in INITIAL_COGS:
             try:
