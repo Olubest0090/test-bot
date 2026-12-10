@@ -13,7 +13,6 @@ import discord
 BRAND_NAME = "GLADIX Technologies"
 TAGLINE = "Building Technology. Empowering Possibilities. Shaping the Future."
 CONTACT_EMAIL = "gladixtechnologies@gmail.com"
-CONTACT_PHONE = "+234 810 741 6870"
 WEBSITE_URL = ""  # Set once the official GLADIX domain is available.
 
 # Official palette (hex ints for discord.Color)
@@ -43,7 +42,7 @@ def gladix_embed(
     embed.add_field(name="Technology Sponsor", value=BRAND_NAME, inline=True)
     embed.add_field(name="Developed by", value=developer, inline=True)
 
-    contact = f"{CONTACT_EMAIL}\n{CONTACT_PHONE}"
+    contact = CONTACT_EMAIL
     if WEBSITE_URL:
         contact = f"[{WEBSITE_URL}]({WEBSITE_URL})\n{contact}"
     embed.add_field(name="Contact", value=contact, inline=False)
