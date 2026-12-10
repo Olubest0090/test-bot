@@ -3,7 +3,8 @@
 Discord bot for the **Politics & War TEST server**  
 https://test.politicsandwar.com/
 
-Built as a multi-tenant version of the Evergreen bot concepts.
+Built as a multi-tenant version of the Evergreen bot concepts.  
+Developed by **Prosper Oluchukwu**.
 
 ## Features
 
@@ -21,6 +22,7 @@ Built as a multi-tenant version of the Evergreen bot concepts.
 | `/warroom create` | Manually create a war room |
 | `/warroom close` | Delete a war room |
 | `/advise` | Quick military comparison / advice |
+| `/sponsor` | About the technology sponsor of this bot |
 
 ## Important Notes
 
@@ -75,3 +77,12 @@ run `database/schema.sql`.
 - Build: `pip install -r requirements.txt`
 - Start: `python bot.py`
 - Add the same environment variables as in `.env`
+
+## Sponsorship
+
+Proudly supported by **GLADIX Technologies**  
+*Building Technology. Empowering Possibilities. Shaping the Future.*
+
+Contact: gladixtechnologies@gmail.com
+
+This project is independently developed and owned by Prosper Oluchukwu. GLADIX Technologies is a technology sponsor and does not own, operate or guarantee this project.

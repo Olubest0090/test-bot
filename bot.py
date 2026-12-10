@@ -47,6 +47,7 @@ INITIAL_COGS = (
     "cogs.backfill",
     "cogs.find",
     "cogs.roomcleanup",
+    "cogs.sponsor",
 )
 
 
