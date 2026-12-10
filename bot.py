@@ -43,6 +43,7 @@ INITIAL_COGS = (
     "cogs.warroom",
     "cogs.waradvisor",
     "cogs.counter",
+    "cogs.statswar",
     "cogs.backfill",
     "cogs.find",
     "cogs.roomcleanup",
