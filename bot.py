@@ -17,6 +17,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from utils import database
+from utils.gladix_branding import install_footer_branding
 from utils.pw_api_safe import ThrottledPWApiClient
 
 load_dotenv()
@@ -58,6 +59,9 @@ class TestBot(commands.Bot):
         self.pw_client: ThrottledPWApiClient | None = None
 
     async def setup_hook(self) -> None:
+        if install_footer_branding():
+            log.info("GLADIX sponsor footer enabled on all embeds")
+
         await database.init_client()
         self.http_session = aiohttp.ClientSession()
         self.pw_client = ThrottledPWApiClient(self.http_session)
